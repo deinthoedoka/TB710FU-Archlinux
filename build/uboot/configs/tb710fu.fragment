@@ -1,0 +1,50 @@
+CONFIG_TEXT_BASE=0x80000000
+CONFIG_OF_SEPARATE=y
+CONFIG_OF_BOARD=y
+CONFIG_DEFAULT_DEVICE_TREE="qcom/sm8650-lenovo-tb710fu"
+CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="board/qualcomm/tb710fu.env"
+CONFIG_OF_LIBFDT_OVERLAY=y
+CONFIG_PHY_QCOM_PM8550B_EUSB2=y
+CONFIG_EFI_LOADER=y
+CONFIG_EFI_DT_FIXUP=y
+CONFIG_CMD_BOOTEFI=y
+CONFIG_CMD_BOOTI=y
+CONFIG_CMD_PART=y
+CONFIG_CMD_FAT=y
+CONFIG_FS_FAT=y
+CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y
+CONFIG_CMD_EXT4=y
+CONFIG_FS_EXT4=y
+CONFIG_CMD_PMIC=y
+CONFIG_CMD_SMC=y
+CONFIG_NO_FB_CLEAR=y
+CONFIG_BUTTON_CMD=y
+# simple-framebuffer -> UEFI GOP: vidconsole + GOP from the XBL-provided
+# framebuffer (chosen/framebuffer@d5100000, 3200x2000 a8r8g8b8), no DSI/DPU.
+CONFIG_VIDEO=y
+CONFIG_VIDEO_SIMPLE=y
+CONFIG_VIDEO_BPP32=y
+CONFIG_VIDEO_FONT_16X32=y
+CONFIG_VIDEO_LOGO=y
+CONFIG_CONSOLE_NORMAL=y
+CONFIG_CONSOLE_MUX=y
+CONFIG_CMD_VIDCONSOLE=y
+CONFIG_CMD_EFIDEBUG=y
+CONFIG_EFI_LOADER=y
+# Reset on panic instead of hanging silently
+# CONFIG_PANIC_HANG is not set
+# CONFIG_EFI_RUNTIME_UPDATE_CAPSULE is not set
+# CONFIG_EFI_CAPSULE_ON_DISK is not set
+# CONFIG_EFI_CAPSULE_FIRMWARE_RAW is not set
+# CONFIG_FASTBOOT_FLASH is not set
+# Disable host OpenSSL tools (OpenSSL 3.6+/4.0 removes ENGINE API)
+# CONFIG_TOOLS_KWBIMAGE is not set
+# CONFIG_TOOLS_MKEFICAPSULE is not set
+# CONFIG_TOOLS_LIBCRYPTO is not set
+# Board has no ethernet device and boot flow is fully local (ext4load + bootefi).
+# Silences "Net: No ethernet found." printed by initr_net (board_r.c) / eth-uclass.
+# CONFIG_NET is not set
+# TrueType 汉化尝试已于 2026-11-29 回退：上板 stb_truetype 栅格化 CFF 子集出现乱码。
+# 字体文件与 Kconfig 注册保留在树里（noto_cjk_menu.ttf），配置关掉即不编译。
+# CONSOLE_TRUETYPE is off by default below.
+# CONFIG_CONSOLE_TRUETYPE is not set

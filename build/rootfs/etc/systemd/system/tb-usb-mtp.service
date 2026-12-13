@@ -1,0 +1,25 @@
+[Unit]
+Description=TB710FU USB MTP gadget - bind UDC once umtprd is ready
+After=systemd-modules-load.service tb-mtp.service
+Wants=tb-mtp.service
+PartOf=tb-mtp.service
+# tb-mtp is Before= this unit, but ordering alone does not prove umtprd has
+# written its descriptors; the script polls functions/ffs.mtp/ready before
+# binding. An empty-but-bound gadget never enumerates.
+#
+# PartOf=tb-mtp: a tb-mtp restart also restarts this unit. Without it this
+# oneshot stays "active (exited)" and the fresh umtprd instance never gets a
+# UDC — the host then sees nothing at all.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb-usb-mtp
+# Unbind on stop so a restart really re-runs ExecStart (with RemainAfterExit the
+# unit would otherwise stay active and `systemctl start` would be a no-op).
+ExecStop=-/usr/local/sbin/tb-usb-mtp-unbind
+RemainAfterExit=yes
+# Script waits up to 30s for the UDC to register + 30s for FunctionFS ready.
+TimeoutStartSec=150
+
+[Install]
+WantedBy=multi-user.target

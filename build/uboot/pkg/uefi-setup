@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""tb-uefi-setup — Migrate a TB710FU kShim boot_a installation to native UEFI.
+
+On a kShim system there is no /boot/Image or /EFI/BOOT/BOOTAA64.EFI on disk:
+the Linux kernel lives *inside* boot_a's DBKP PackedKernel container. This
+script extracts the running Arch Image and DTB from the live boot_a manifest
+and lays out the filesystem UEFI chain that the U-Boot bootloader expects:
+
+    /boot/Image                          (raw arm64 Image, EFISTUB)
+    /boot/sm8650-lenovo-tb710fu.dtb      (device tree)
+    /EFI/BOOT/BOOTAA64.EFI               (systemd-boot)
+    /loader/loader.conf
+    /loader/entries/arch.conf
+
+It is idempotent: if the system is already booting via UEFI (/sys/firmware/efi
+exists and /EFI/BOOT/BOOTAA64.EFI is present), it exits without touching
+anything. It never writes to boot_a — flashing is done separately by
+flash-bootimg, after this script has succeeded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import os
+import re
+import shutil
+import struct
+import sys
+from pathlib import Path
+
+PAGE = 4096
+SYSTEMD_BOOT_SRC = Path("/usr/lib/systemd/boot/efi/systemd-bootaa64.efi")
+EFI_DST = Path("/EFI/BOOT/BOOTAA64.EFI")
+LOADER_CONF = Path("/loader/loader.conf")
+ENTRIES_DIR = Path("/loader/entries")
+ENTRY_CONF = ENTRIES_DIR / "arch.conf"
+KERNEL_DST = Path("/boot/Image")
+DTB_DST = Path("/boot/sm8650-lenovo-tb710fu.dtb")
+FDT_MAGIC = b"\xd0\x0d\xfe\xed"
+
+
+def log(msg: str) -> None:
+    print(f"[tb-uefi-setup] {msg}", flush=True)
+
+
+def die(msg: str) -> None:
+    print(f"[tb-uefi-setup] ERROR: {msg}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def detect_slot_suffix() -> str:
+    """Detect active A/B slot suffix from /proc/cmdline (fallback to '_a')."""
+    try:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"\bandroidboot\.slot_suffix=(_[ab])\b", cmdline)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "_a"
+
+
+def atomic_write_bytes(dst: Path, data: bytes, mode: int = 0o644) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.write_bytes(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, dst)
+
+
+def atomic_write_text(dst: Path, text: str, mode: int = 0o644) -> None:
+    atomic_write_bytes(dst, text.encode("utf-8"), mode=mode)
+
+
+def is_valid_fdt_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 4096:
+            return False
+        with open(path, "rb") as f:
+            return f.read(4) == FDT_MAGIC
+    except OSError:
+        return False
+
+
+def manifest_entries(man: bytes) -> dict[str, dict]:
+    """Parse a DBKP (DualBootKernelPatcher) manifest into name -> entry."""
+    magic = man[:4]
+    if magic != b"KPMF":
+        die(f"boot manifest magic is {magic!r}, expected b'KPMF' (not a DBKP image)")
+    count = struct.unpack_from("<I", man, 8)[0]
+    if count <= 0 or count > 64:
+        die(f"implausible manifest entry count: {count}")
+    ents: dict[str, dict] = {}
+    pos = 60
+    for _ in range(count):
+        (off, size, typ, flags, load, ent, dtb, align, cmax, nlen) = struct.unpack_from(
+            "<QQIIQIIIQI", man, pos
+        )
+        name = man[pos + 56:pos + 56 + nlen].decode("latin1")
+        ents[name] = dict(name=name, off=off, size=size)
+        pos += 56 + ((nlen + 3) // 4) * 4
+    return ents
+
+
+def read_live_kernel(boot_part: Path) -> tuple[bytes, bytes]:
+    """Return (Image, DTB) extracted from the live kShim boot partition."""
+    if not boot_part.exists():
+        die(f"{boot_part} not found")
+
+    with open(boot_part, "rb") as f:
+        header = f.read(PAGE)
+        if header[:8] != b"ANDROID!":
+            die(f"{boot_part.name} is not an Android boot image (already UEFI? aborting)")
+        kernel_size = struct.unpack_from("<I", header, 8)[0]
+        if kernel_size == 0 or kernel_size > 100 * 1024 * 1024:
+            die(f"implausible {boot_part.name} kernel_size: {kernel_size}")
+        blob = f.read(kernel_size)
+
+    man_off = struct.unpack_from("<Q", blob, 0x20)[0]
+    man_size = struct.unpack_from("<Q", blob, 0x28)[0]
+    if man_off == 0 or man_size == 0 or man_off + man_size > len(blob):
+        die(f"{boot_part.name} has no DBKP manifest (already UEFI? aborting)")
+    ents = manifest_entries(blob[man_off:man_off + man_size])
+
+    image = dtb = None
+    for key in ("Arch", "Arch Kernel", "Arch Image"):
+        if key in ents:
+            e = ents[key]
+            image = blob[e["off"]:e["off"] + e["size"]]
+            log(f"extracted kernel from manifest entry '{key}' ({len(image)} bytes)")
+            break
+    if "Arch DTB" in ents:
+        e = ents["Arch DTB"]
+        dtb = blob[e["off"]:e["off"] + e["size"]]
+        log(f"extracted DTB from manifest entry 'Arch DTB' ({len(dtb)} bytes)")
+
+    if image is None:
+        die(f"no Arch kernel entry found in {boot_part.name} manifest")
+    if image[:2] == b"\x1f\x8b":
+        log("kernel segment is gzip-compressed, decompressing")
+        image = gzip.decompress(image)
+    if len(image) < 0x40 or image[0x38:0x3c] != b"ARMd":
+        die("extracted kernel is not a raw arm64 Image (missing 'ARMd' magic)")
+    if image[:2] != b"MZ":
+        die("extracted kernel lacks PE/COFF EFISTUB ('MZ') header; refusing to switch to UEFI")
+    if dtb is None:
+        die(f"no Arch DTB entry found in {boot_part.name} manifest")
+    if dtb[:4] != FDT_MAGIC:
+        die("extracted DTB is not a valid FDT blob")
+    return image, dtb
+
+
+def install_boot_files(image: bytes, dtb: bytes, slot_suffix: str, force_dtb: bool = False) -> None:
+    atomic_write_bytes(KERNEL_DST, image, 0o644)
+    log(f"wrote {KERNEL_DST} ({len(image)} bytes, sha256={hashlib.sha256(image).hexdigest()[:16]}...)")
+
+    if not force_dtb and is_valid_fdt_file(DTB_DST):
+        existing_sha = hashlib.sha256(DTB_DST.read_bytes()).hexdigest()[:16]
+        log(
+            f"preserving existing valid DTB {DTB_DST} "
+            f"({DTB_DST.stat().st_size} bytes, sha256={existing_sha}...) — "
+            "refusing to downgrade with legacy kShim DTB"
+        )
+    else:
+        atomic_write_bytes(DTB_DST, dtb, 0o644)
+        log(f"wrote {DTB_DST} ({len(dtb)} bytes)")
+
+    if not SYSTEMD_BOOT_SRC.is_file():
+        die(f"{SYSTEMD_BOOT_SRC} missing — install the 'systemd' package first")
+    atomic_write_bytes(EFI_DST, SYSTEMD_BOOT_SRC.read_bytes(), 0o644)
+    log(f"installed {EFI_DST}")
+
+    atomic_write_text(
+        LOADER_CONF,
+        "default arch.conf\n"
+        "timeout 2\n"
+        "console-mode max\n"
+        "editor yes\n"
+        "random-seed-mode off\n",
+        0o644,
+    )
+    log(f"wrote {LOADER_CONF}")
+
+    atomic_write_text(
+        ENTRY_CONF,
+        "title      Arch Linux (TB710FU)\n"
+        "linux      /boot/Image\n"
+        "devicetree /boot/sm8650-lenovo-tb710fu.dtb\n"
+        "options    console=tty0 loglevel=7 clk_ignore_unused pd_ignore_unused "
+        f"regulator_ignore_unused rdinit=/init tb710fu.nbd androidboot.slot_suffix={slot_suffix}\n",
+        0o644,
+    )
+    log(f"wrote {ENTRY_CONF} (slot_suffix={slot_suffix})")
+    os.sync()
+
+
+def already_uefi() -> bool:
+    return Path("/sys/firmware/efi").is_dir() and EFI_DST.is_file()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Prepare native UEFI boot files from live kShim boot partition")
+    parser.add_argument("--force-dtb", action="store_true", help="Overwrite existing /boot DTB with extracted kShim DTB")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        die("must run as root")
+
+    if already_uefi():
+        log("system already boots via UEFI and the EFI payload is in place; nothing to do")
+        return 0
+
+    slot_suffix = detect_slot_suffix()
+    boot_part = Path(f"/dev/disk/by-partlabel/boot{slot_suffix}")
+    log(f"detected active slot '{slot_suffix}'; preparing native UEFI boot files from {boot_part} ...")
+    image, dtb = read_live_kernel(boot_part)
+    install_boot_files(image, dtb, slot_suffix=slot_suffix, force_dtb=args.force_dtb)
+    log("")
+    log(f"Native UEFI boot files are ready. {boot_part.name} has NOT been touched yet;")
+    log("flash-bootimg will install the U-Boot bootloader next.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * TB710FU booted from the kShimC menu (boot_a), diagnostic profile.
+ * Base board = tb710fu-linux sm8650-lenovo-tb710fu.dts.
+ * - Console on the ABL splash scanout via simple-framebuffer: kShimC fills
+ *   this disabled template with the measured scanout and enables it.
+ * - MDSS/DSI/GPU nodes on, drivers modular + blacklisted (see step 5 note);
+ *   video (iris) on (matches the deployed 2026-11-01 image); WiFi on PCIe0,
+ *   ath12k loaded on demand.
+ */
+#include "sm8650-lenovo-tb710fu.dts"
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/gpio-keys.h>
+
+/ {
+	chosen {
+		/* The two trailing tokens were baked into the deployed boot_a DTB by
+		 * the 2026-11-01 packing step (/proc/cmdline shows them once, so
+		 * kShimC does not append them at runtime). Kept verbatim so a DTB
+		 * swap never changes the kernel command line. */
+		bootargs = "console=tty0 loglevel=7 clk_ignore_unused pd_ignore_unused regulator_ignore_unused rdinit=/init tb710fu.nbd androidboot.slot_suffix=_a";
+		/delete-property/ stdout-path;
+
+		framebuffer0: framebuffer@d5100000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xd5100000 0x0 (3200 * 2000 * 4)>;
+			width = <3200>;
+			height = <2000>;
+			stride = <(3200 * 4)>;
+			format = "a8r8g8b8";
+			status = "disabled";
+		};
+	};
+};
+
+/* Step 5 (10/19): MDSS/DSI/GPU nodes enabled (base dts = tbl's working panel
+ * description). Their drivers are modules (msm, panel-nt36532-wqhd-dual-dsi-dsc,
+ * sy7758, aw37503, dispcc_sm8550, gpucc_sm8650) and stay blacklisted on the rootfs
+ * until the native panel is proven: an enabled-but-unprobed node leaves ABL's
+ * scanout alone (same as dispcc), so simpledrm keeps working. */
+/* 11-04: iris stays enabled — the deployed image already ran it (video decode);
+ * the source-side disable above was stale, never shipped in any boot image. */
+&iris { status = "okay"; };
+
+&mdss {
+	memory-region = <&framebuffer_mem>;
+};
+
+/* RTC: the PMK8550 counter is not AP-writable (SPMI write DENIED -> EPERM even
+ * with allow-set-time; alarm regs write fine). The mainline way to set the time
+ * on this PMIC is a software epoch offset persisted in an SDAM cell: set_time()
+ * writes rtc-offset@b8, read_time() adds it back, .shutdown stores drift < 30s.
+ * Without a cell the driver has no store (no UEFI variable either) and set_time
+ * returns -ENODEV, so the clock is never written back and every cold boot lands
+ * in 1970 until NTP fixes it. */
+&pmk8550_rtc {
+	nvmem-cell-names = "offset";
+	nvmem-cells = <&rtc_offset>;
+};
+
+/* sdam_2 user window 0x40-0xbf: 0x40/41/44 read-only, reboot-reason@48, ZUI
+ * keeps data around 0x58-0x61; 0xb8-0xbb is untouched. */
+&pmk8550_sdam_2 {
+	rtc_offset: rtc-offset@b8 {
+		reg = <0xb8 0x4>;
+	};
+};
+
+/* USB: dual role via pmic-glink UCSI (needs the ADSP, now running):
+ * device role towards a PC (NCM console), host role on an OTG adapter/hub. */
+
+/* Your own unit's BT address (HyperOS: getprop ro.odm.lenovo.btaddr), little-endian;
+ * all zeros = unset. The base dts carries another unit's address. */
+&uart14 {
+	bluetooth {
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+/* ADSP/CDSP firmware = this device's own split images from HyperOS
+ * /vendor/firmware_mnt/image (installed under qcom/sm8650/xiaoxin/gt/). */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8650/xiaoxin/gt/adsp.mbn",
+			"qcom/sm8650/xiaoxin/gt/adsp_dtb.mbn";
+};
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8650/xiaoxin/gt/cdsp.mbn",
+			"qcom/sm8650/xiaoxin/gt/cdsp_dtb.mbn";
+};
+
+/* aw37504 bias + sy7758 backlights: enabled for the native panel; their drivers
+ * (aw37503, sy7758) are modules and blacklisted until the panel test -- a probed
+ * aw37503 with no consumer drives ENP/ENN low -> black. */
+
+/* dispcc: keep the node ENABLED but never load its driver (rootfs blacklists
+ * dispcc_sm8550). Probing reconfigures the display PLLs (scanout dies); a
+ * disabled node lets rpmhpd sync_state drop the MMCX vote (scanout dies too).
+ * An enabled-but-unprobed consumer keeps sync_state pending -> votes kept. */
+
+/* Speakers: 4x Awinic AW882xx smart PA on i2c_hub_4, fed by TDM1 (SECONDARY_TDM_RX_0,
+ * 4 slots x 32 bit). Taken from tb710fu-linux's running DTB (dtb-20261006). */
+&tlmm {
+	tdm1_clk_active: tdm1-clk-active-state {
+		pins = "gpio121"; function = "i2s1_sck"; drive-strength = <8>; bias-disable; output-high;
+	};
+	tdm1_clk_sleep: tdm1-clk-sleep-state {
+		pins = "gpio121"; function = "gpio"; drive-strength = <2>; bias-pull-down; input-enable;
+	};
+	tdm1_ws_active: tdm1-ws-active-state {
+		pins = "gpio123"; function = "i2s1_ws"; drive-strength = <8>; bias-disable; output-high;
+	};
+	tdm1_ws_sleep: tdm1-ws-sleep-state {
+		pins = "gpio123"; function = "gpio"; drive-strength = <2>; bias-pull-down; input-enable;
+	};
+	tdm1_din_active: tdm1-din-active-state {
+		pins = "gpio122"; function = "i2s1_data0"; drive-strength = <8>; bias-disable;
+	};
+	tdm1_din_sleep: tdm1-din-sleep-state {
+		pins = "gpio122"; function = "gpio"; drive-strength = <2>; bias-pull-down; input-enable;
+	};
+	tdm1_dout_active: tdm1-dout-active-state {
+		pins = "gpio124"; function = "i2s1_data1"; drive-strength = <8>; bias-disable;
+	};
+	tdm1_dout_sleep: tdm1-dout-sleep-state {
+		pins = "gpio124"; function = "gpio"; drive-strength = <2>; bias-pull-down; input-enable;
+	};
+};
+
+&i2c_master_hub_0 {
+	status = "okay";
+};
+
+&i2c_hub_4 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	spk_amp0: aw882xx@34 {
+		compatible = "awinic,aw882xx_smartpa"; reg = <0x34>; #sound-dai-cells = <0>;
+		rename-flag = <1>; monitor-mode = "hal_monitor"; aw-cali-mode = "none";
+		aw-re-max = <30000>; aw-re-min = <4000>; sync-load = <1>; sound-channel = <0>;
+		reset-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+	};
+	spk_amp1: aw882xx@35 {
+		compatible = "awinic,aw882xx_smartpa"; reg = <0x35>; #sound-dai-cells = <0>;
+		rename-flag = <1>; monitor-mode = "hal_monitor"; aw-cali-mode = "none";
+		aw-re-max = <30000>; aw-re-min = <4000>; sync-load = <1>; sound-channel = <1>;
+		reset-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+	};
+	spk_amp2: aw882xx@36 {
+		compatible = "awinic,aw882xx_smartpa"; reg = <0x36>; #sound-dai-cells = <0>;
+		rename-flag = <1>; monitor-mode = "hal_monitor"; aw-cali-mode = "none";
+		aw-re-max = <30000>; aw-re-min = <4000>; sync-load = <1>; sound-channel = <2>;
+		reset-gpios = <&tlmm 2 GPIO_ACTIVE_HIGH>;
+	};
+	spk_amp3: aw882xx@37 {
+		compatible = "awinic,aw882xx_smartpa"; reg = <0x37>; #sound-dai-cells = <0>;
+		rename-flag = <1>; monitor-mode = "hal_monitor"; aw-cali-mode = "none";
+		aw-re-max = <30000>; aw-re-min = <4000>; sync-load = <1>; sound-channel = <3>;
+		reset-gpios = <&tlmm 60 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/ {
+	sound {
+		compatible = "qcom,sm8650-sndcard", "qcom,sm8450-sndcard";
+		model = "Lenovo-TB710FU";
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&tdm1_clk_active &tdm1_ws_active &tdm1_din_active &tdm1_dout_active>;
+		pinctrl-1 = <&tdm1_clk_sleep &tdm1_ws_sleep &tdm1_din_sleep &tdm1_dout_sleep>;
+
+		/* WCD9395 headset/headphone + internal mic routing.
+		 * Mic wiring from stock HyperOS DTB: AMIC1/2/3 -> wcd939x ADC1/ADC2
+		 * (swr dmics disabled in vendor overlay). Same as SpendyYT
+		 * tb710fu dts / sm8650-ayaneo-common.dtsi template. */
+		audio-routing = "IN1_HPHL", "HPHL_OUT",
+				"IN2_HPHR", "HPHR_OUT",
+				"AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
+				"AMIC3", "MIC BIAS3",
+				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS4",
+				"TX SWR_INPUT0", "ADC1_OUTPUT",
+				"TX SWR_INPUT1", "ADC2_OUTPUT",
+				"TX SWR_INPUT2", "ADC3_OUTPUT",
+				"TX SWR_INPUT3", "ADC4_OUTPUT";
+
+		aw-spk-dai-link {
+			link-name = "AW882xx Playback";
+			cpu {
+				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <32>;
+				dai-tdm-slot-rx-mask = <0xf>;
+			};
+			codec {
+				sound-dai = <&spk_amp0>, <&spk_amp1>, <&spk_amp2>, <&spk_amp3>;
+			};
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		wcd-playback-dai-link {
+			link-name = "WCD Playback";
+
+			cpu {
+				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+			};
+
+			codec {
+				sound-dai = <&wcd939x 0>, <&swr1 0>, <&lpass_rxmacro 0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+
+			cpu {
+				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+			};
+
+			codec {
+				/* SoundWire DAI index 1, not 0: the wcd939x-sdw driver
+				 * registers its first DAI as playback, capture starts at
+				 * DAI 1. Using 0 leaves the host capture side unconfigured
+				 * -> codec powers up, one startup transient, then pure
+				 * digital silence (fakerUZI/tb710fu-repair-catalog,
+				 * contributions/microphone-snap1). */
+				sound-dai = <&wcd939x 1>, <&swr2 1>, <&lpass_txmacro 0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+};
+
+/* GPU top level as on HyperOS (kgsl max_clock 903 MHz; vendor DTB pwrlevel 0:
+ * 903 MHz @ RPMh level 384 = TURBO, bus index 9 = highest, same ACD value as 834). */
+&gpu_opp_table {
+	opp-903000000 {
+		opp-hz = /bits/ 64 <903000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <14398437>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+};
+
+/*
+ * Active pen (Lenovo Tab Pen Plus) through the NT36532 touch IC, as in the
+ * HyperOS dtbo (novatek,pen-support): registers "NVTCapacitivePen"
+ * (pressure 0-4095, tilt, BTN_STYLUS/BTN_STYLUS2) and reads the 14-byte pen
+ * packet after the finger data.
+ */
+&spi4 {
+	touchscreen@0 {
+		novatek,pen-support;
+	};
+};
+
+#include "sm8650-lenovo-tb710fu-pogo-pen.dtsi"
+
+/ {
+	gpio-keys-cover {
+		compatible = "gpio-keys";
+		label = "tb-cover-lid";
+
+		lid-cover {
+			label = "Flip Cover Hall Sensor";
+			gpios = <&tlmm 66 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <60>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_DEASSERTED>;
+		};
+	};
+};
+
+&mdss_dp0 {
+	status = "okay";
+};
+

@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU USB MTP Mode & Lock-Screen Manager
+After=dbus.service systemd-logind.service tb-mtp.service
+Wants=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-usb-mgr
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

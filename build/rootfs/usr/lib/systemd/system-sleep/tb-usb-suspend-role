@@ -1,0 +1,77 @@
+#!/bin/sh
+# tb710fu: USB gadget handling around s2idle suspend.
+#
+# 2026-11-27 (MTP-only upgrade):
+# 1. Always unbind the UDC on pre-suspend when bound (both when idle and when
+#    configured):
+#    - Protects charger BC1.2/QC handshake during suspend;
+#    - Cleanly disconnects the host before s2idle so umtprd (which ignores
+#      FUNCTIONFS_SUSPEND) never wakes up with a wedged MTP session.
+# 2. On post-resume, wait 5s for PMIC charging/role-switch to settle, then
+#    rebind only if MTP mode is active and ffs.mtp/ready == 1.
+
+LOG=/var/log/tb-usb-suspend.log
+STATE=/run/tb-usb-suspend.udc
+MODE_FILE=/var/lib/tb-usb-mode/mode
+G=/sys/kernel/config/usb_gadget/g1
+
+ts() { date "+%Y-%m-%d %H:%M:%S"; }
+pwr() {
+  local on typ v icl icur bcur
+  on=$(cat /sys/class/power_supply/qcom-battmgr-usb/online 2>/dev/null || echo "?")
+  typ=$(grep -o "\[[^]]*\]" /sys/class/power_supply/qcom-battmgr-usb/usb_type 2>/dev/null || echo "?")
+  v=$(cat /sys/class/power_supply/qcom-battmgr-usb/voltage_now 2>/dev/null || echo "?")
+  icl=$(cat /sys/class/power_supply/qcom-battmgr-usb/input_current_limit 2>/dev/null || echo "?")
+  icur=$(cat /sys/class/power_supply/qcom-battmgr-usb/current_now 2>/dev/null || echo "?")
+  bcur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null || echo "?")
+  echo "online=$on type=$typ v=$v icl=$icl usb_cur=$icur bat_cur=$bcur"
+}
+
+# Never touch the gadget on NBD-root boots
+grep -q "^/dev/nbd0" /proc/mounts && exit 0
+
+case "$1" in
+  pre)
+    UDC=$(cat "$G/UDC" 2>/dev/null || true)
+    USTATE=$(cat "/sys/class/udc/$UDC/state" 2>/dev/null || echo "none")
+    if [ -n "$UDC" ]; then
+      echo "$UDC" > "$STATE"
+      echo "" > "$G/UDC" 2>/dev/null || true
+      echo "$(ts) [pre] unbound UDC=$UDC (was state=$USTATE) | $(pwr)" >> "$LOG"
+    else
+      rm -f "$STATE"
+      echo "$(ts) [pre] UDC already unbound | $(pwr)" >> "$LOG"
+    fi
+    ;;
+  post)
+    if [ -f "$STATE" ]; then
+      UDC=$(cat "$STATE" 2>/dev/null || true)
+      rm -f "$STATE"
+      echo "$(ts) [post] woke up, deferring UDC rebind (5s) | $(pwr)" >> "$LOG"
+      systemctl reset-failed tb-usb-rebind.service 2>/dev/null || true
+      systemd-run --no-block --unit=tb-usb-rebind.service --description="Deferred USB gadget UDC rebind after suspend" \
+        /bin/sh -c "
+          sleep 5
+          if [ -f \"$MODE_FILE\" ] && [ \"\$(cat \"$MODE_FILE\" 2>/dev/null)\" = \"charge\" ]; then
+            echo \"\$(date '+%Y-%m-%d %H:%M:%S') [post+5s] mode=charge, skipping rebind\" >> \"$LOG\"
+            exit 0
+          fi
+          if ! systemctl is-active --quiet tb-mtp.service; then
+            echo \"\$(date '+%Y-%m-%d %H:%M:%S') [post+5s] tb-mtp inactive, skipping rebind\" >> \"$LOG\"
+            exit 0
+          fi
+          if [ \"\$(cat \"$G/functions/ffs.mtp/ready\" 2>/dev/null)\" != \"1\" ]; then
+            echo \"\$(date '+%Y-%m-%d %H:%M:%S') [post+5s] ffs.mtp not ready, skipping rebind\" >> \"$LOG\"
+            exit 0
+          fi
+          if [ -n \"$UDC\" ] && [ -d \"$G\" ] && [ -z \"\$(cat \"$G/UDC\" 2>/dev/null)\" ]; then
+            echo \"$UDC\" > \"$G/UDC\" 2>/dev/null || true
+            echo \"\$(date '+%Y-%m-%d %H:%M:%S') [post+5s] rebound UDC=$UDC\" >> \"$LOG\"
+          fi
+        " >/dev/null 2>&1 || true
+    else
+      echo "$(ts) [post] woke up, no deferred rebind | $(pwr)" >> "$LOG"
+    fi
+    ;;
+esac
+exit 0

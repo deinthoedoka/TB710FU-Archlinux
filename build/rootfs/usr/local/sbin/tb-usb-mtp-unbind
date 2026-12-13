@@ -1,0 +1,31 @@
+#!/bin/sh
+# TB710FU: unbind the MTP gadget from the UDC (tb-usb-mtp ExecStop).
+#
+# Only unlinks the gadget from the controller; the function/config structure is
+# left intact so tb-usb-mtp can bind again immediately. Never touches a binding
+# it did not need to: if nothing is bound this is a no-op.
+#
+# Refuses to act on an NBD-root boot — there the root fs lives on this very
+# USB link and unbinding would take the system down.
+
+G=/sys/kernel/config/usb_gadget/g1
+
+grep -q '^/dev/nbd0' /proc/mounts && {
+    echo "root fs is on /dev/nbd0, refusing to unbind the gadget" >&2
+    exit 0
+}
+
+cur=$(cat $G/UDC 2>/dev/null)
+[ -n "$cur" ] || exit 0
+
+echo "" > $G/UDC || exit 1
+n=0
+while [ $n -lt 10 ] && [ -n "$(cat $G/UDC 2>/dev/null)" ]; do
+    sleep 0.5; n=$((n+1))
+done
+[ -z "$(cat $G/UDC 2>/dev/null)" ] || {
+    echo "failed to unbind UDC (still $(cat $G/UDC 2>/dev/null))" >&2
+    exit 1
+}
+echo "unbound UDC (was $cur)"
+exit 0

@@ -1,0 +1,28 @@
+[Unit]
+Description=TB710FU MTP gadget responder (uMTP-Responder over FunctionFS)
+# MTP-only gadget as of 2026-11-27: the old ffs.mtp + ncm.usb0 composite is
+# gone (Windows has no CDC-NCM driver, which is what the carrier watchdog
+# kept mis-firing on and what made MTP drop every 45s). SSH is Wi-Fi only now.
+#
+# Ordering: gadget prep -> umtprd (writes descriptors) -> tb-usb-mtp (bind UDC).
+# Binding the UDC before umtprd has written descriptors leaves the host with an
+# empty shell that never enumerates.
+Before=tb-usb-mtp.service
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/tb-mtp-gadget
+ExecStart=/usr/local/bin/umtprd
+Restart=always
+RestartSec=3
+# umtprd's graceful-shutdown path can deadlock: the SIGTERM handler only sets a
+# flag, and one of the deinit pthread_join()s then waits on a worker that has
+# already exited on its own. Observed once on 2026-11-27 as a `systemctl stop`
+# stuck in "deactivating" until SIGKILL. Nothing here needs a clean unmount, so
+# skip the graceful path and stop hard.
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+
+[Install]
+WantedBy=multi-user.target

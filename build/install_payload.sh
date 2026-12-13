@@ -81,7 +81,13 @@ chmod 0755 "$ROOT"/usr/local/sbin/tb-* "$ROOT"/usr/local/sbin/wifi-on "$ROOT"/us
 echo "== enable services"
 S=$E/etc/systemd/system
 mkdir -p "$S/multi-user.target.wants" "$S/display-manager.service.wants"
-for u in tb-native-display tb-usb-ncm tb-usb-ncm-watch tb-wifi tb-wifi-up tb-audio-init tb-adsp-audio-check tb-touch-check; do
+# 2026-11-27: tb-usb-ncm / tb-usb-ncm-watch are deliberately NOT enabled any
+# more. The gadget is MTP-only now (see rootfs/usr/local/sbin/tb-usb-mtp):
+# Windows ships no CDC-NCM driver, so usb0 sat at NO-CARRIER forever, the
+# carrier watchdog read that as "gadget stuck" and rebound the UDC every 45s,
+# and the host saw an unplug/replug every 45s. Enabling those two here is what
+# kept resurrecting the bug after every reflash.
+for u in tb-native-display tb-mtp tb-usb-mtp tb-usb-mgr tb-wifi tb-wifi-up tb-audio-init tb-adsp-audio-check tb-touch-check; do
   ln -sfn /etc/systemd/system/$u.service "$S/multi-user.target.wants/$u.service"
 done
 ln -sfn /etc/systemd/system/tb-native-display.service "$S/display-manager.service.wants/tb-native-display.service"

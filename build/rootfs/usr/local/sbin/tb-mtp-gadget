@@ -1,0 +1,56 @@
+#!/bin/sh
+# TB710FU: MTP gadget 前置准备（幂等）。
+#
+# 2026-11-27:
+# - MTP-only gadget（无 ncm.usb0）
+# - USB 3.2 SuperSpeedPlus (bcdUSB=0x0320)
+# - MS OS 1.0 Descriptors (os_desc/use=1, qw_sign=MSFT100) 供 Windows 零驱动秒认
+#
+# UDC 绑定由 tb-usb-mtp 在 functions/ffs.mtp/ready == 1 后执行。
+# 由 tb-mtp.service 的 ExecStartPre 调用。
+#
+# 注意: configfs 的 symlink 目标按当前目录解析，必须先 cd $G 再 ln。
+G=/sys/kernel/config/usb_gadget/g1
+
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+modprobe libcomposite 2>/dev/null
+
+# umtprd 的命令队列需要 /dev/mqueue（-cmd:lock / -cmd:unlock 依赖它）
+mountpoint -q /dev/mqueue || { mkdir -p /dev/mqueue; mount -t mqueue none /dev/mqueue 2>/dev/null; }
+
+mkdir -p "$G"
+cd "$G" || exit 1
+
+# 仅在 UDC 未绑定时写设备级属性，避免对已绑定 gadget 写入返回 EBUSY
+if [ -z "$(cat UDC 2>/dev/null)" ]; then
+    echo 0x1d6b > idVendor
+    echo 0x0104 > idProduct
+    echo 0x0320 > bcdUSB
+    echo 0x0100 > bcdDevice
+    echo 0x00   > bDeviceClass
+    echo 0x00   > bDeviceSubClass
+    echo 0x00   > bDeviceProtocol
+
+    mkdir -p strings/0x409
+    echo "Lenovo"       > strings/0x409/manufacturer
+    echo "TB710FU"      > strings/0x409/product
+    echo "tb710fu-arch" > strings/0x409/serialnumber
+
+    mkdir -p configs/c.1/strings/0x409
+    echo "MTP" > configs/c.1/strings/0x409/configuration
+    echo 500   > configs/c.1/MaxPower
+
+    # MS OS 1.0 Descriptors（与 umtprd 的 FUNCTIONFS_HAS_MS_OS_DESC 配合）
+    if [ -d os_desc ]; then
+        echo 1       > os_desc/use
+        echo 0x1     > os_desc/b_vendor_code
+        echo MSFT100 > os_desc/qw_sign
+        [ -e os_desc/c.1 ] || ln -s configs/c.1 os_desc/
+    fi
+fi
+
+mkdir -p functions/ffs.mtp /dev/ffs-mtp
+mountpoint -q /dev/ffs-mtp || mount -t functionfs mtp /dev/ffs-mtp
+[ -e configs/c.1/ffs.mtp ] || ln -s functions/ffs.mtp configs/c.1/ffs.mtp
+
+exit 0

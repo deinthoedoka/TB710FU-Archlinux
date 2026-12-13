@@ -1,0 +1,573 @@
+diff --git a/arch/arm/cpu/armv8/u-boot.lds b/arch/arm/cpu/armv8/u-boot.lds
+index 231ab28b..35012ebf 100644
+--- a/arch/arm/cpu/armv8/u-boot.lds
++++ b/arch/arm/cpu/armv8/u-boot.lds
+@@ -154,7 +154,7 @@ SECTIONS
+ 	/*
+ 	 * arch/arm/lib/crt0_64.S assumes __bss_start - __bss_end % 8 == 0
+ 	 */
+-	.bss ADDR(.rela.dyn) (OVERLAY) : {
++	.bss __rel_dyn_start (NOLOAD) : {
+ 		__bss_start = .;
+ 		*(.bss*)
+ 		. = ALIGN(8);
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 343e825c..54b9523e 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -3,5 +3,6 @@
+ # (C) Copyright 2015 Mateusz Kulikowski <mateusz.kulikowski@gmail.com>
+ 
+ obj-y += board.o
++obj-y += edl.o
+ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 35735f15..4b5fafb9 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -568,7 +568,7 @@ int board_late_init(void)
+ 		log_warning("%s: Failed to reserve memory for copying FDT\n",
+ 			    __func__);
+ 	else
+-		memcpy((void *)addr, (void *)gd->fdt_blob,
++		memcpy((void *)env_get_hex("fdt_addr_r", 0), (void *)gd->fdt_blob,
+ 		       fdt32_to_cpu(fdt_blob->totalsize));
+ 
+ 	configure_env();
+diff --git a/cmd/bootmenu.c b/cmd/bootmenu.c
+index b55f5579..065a7eca 100644
+--- a/cmd/bootmenu.c
++++ b/cmd/bootmenu.c
+@@ -482,7 +482,7 @@ static void menu_display_statusline(struct menu *m)
+ 	printf(ANSI_CURSOR_POSITION, 1, 1);
+ 	puts(ANSI_CLEAR_LINE);
+ 	printf(ANSI_CURSOR_POSITION, 2, 3);
+-	puts("*** U-Boot Boot Menu ***");
++		puts("*** U-Boot Boot Menu ***");
+ 	puts(ANSI_CLEAR_LINE_TO_END);
+ 	printf(ANSI_CURSOR_POSITION, 3, 1);
+ 	puts(ANSI_CLEAR_LINE);
+diff --git a/drivers/clk/qcom/clock-sm8650.c b/drivers/clk/qcom/clock-sm8650.c
+index 7c49e99c..1203a242 100644
+--- a/drivers/clk/qcom/clock-sm8650.c
++++ b/drivers/clk/qcom/clock-sm8650.c
+@@ -64,12 +64,31 @@ static const struct freq_tbl ftbl_gcc_pcie_0_phy_rchng_clk_src[] = {
+ 	{ }
+ };
+ 
++/* Linux gcc-sm8650.c: GPLL4 main is 806 MHz; mux selection is 5. */
++static const struct freq_tbl ftbl_ufs_unipro[] = {
++	F(100000000, CFG_CLK_SRC_GPLL0_EVEN, 3, 0, 0),
++	F(201500000, (5 << 8), 4, 0, 0),
++	F(403000000, (5 << 8), 2, 0, 0),
++	{ }
++};
++
+ static ulong sm8650_set_rate(struct clk *clk, ulong rate)
+ {
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+ 	const struct freq_tbl *freq;
+ 
+ 	switch (clk->id) {
++	case GCC_UFS_PHY_UNIPRO_CORE_CLK:
++		if (!rate || rate > 403000000)
++			return -EINVAL;
++		freq = qcom_find_freq(ftbl_ufs_unipro, rate);
++		/* F() already encodes HID: replace, do not encode/OR it again. */
++		clrsetbits_le32(priv->base + 0x7709c,
++			       GENMASK(4, 0) | GENMASK(10, 8) |
++			       GENMASK(13, 12) | BIT(20),
++			       freq->pre_div | freq->src);
++		clk_bcr_update(priv->base + 0x77098);
++		return freq->freq;
+ 	case GCC_QUPV3_WRAP2_S7_CLK: /* UART15 */
+ 		freq = qcom_find_freq(ftbl_gcc_qupv3_wrap1_s3_clk_src, rate);
+ 		clk_rcg_set_rate_mnd(priv->base, 0x1e898,
+@@ -201,6 +220,7 @@ static int sm8650_enable(struct clk *clk)
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+ 
+ 	switch (clk->id) {
++	case GCC_CFG_NOC_USB3_PRIM_AXI_CLK:
+ 	case GCC_AGGRE_USB3_PRIM_AXI_CLK:
+ 		qcom_gate_clk_en(priv, GCC_USB30_PRIM_MASTER_CLK);
+ 		fallthrough;
+diff --git a/drivers/gpio/qcom_pmic_gpio.c b/drivers/gpio/qcom_pmic_gpio.c
+index ad4a70dd..cc306b31 100644
+--- a/drivers/gpio/qcom_pmic_gpio.c
++++ b/drivers/gpio/qcom_pmic_gpio.c
+@@ -125,16 +125,16 @@ static int qcom_gpio_set_direction(struct udevice *dev, unsigned int offset,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	_qcom_gpio_set_direction(dev, offset, input, value);
+-
+-	/* Set the right pull (no pull) */
+-	ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
+-			     REG_DIG_PULL_NO_PU);
++	ret = _qcom_gpio_set_direction(dev, offset, input, value);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Configure output pin drivers if needed */
++	/* Input bias and VIN belong to the board's pinctrl state. */
+ 	if (!input) {
++		ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
++				     REG_DIG_PULL_NO_PU);
++		if (ret < 0)
++			return ret;
+ 		/* Select the VIN - VIN0, pin is input so it doesn't matter */
+ 		ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_VIN_CTL,
+ 				     REG_DIG_VIN_VIN0);
+@@ -321,9 +321,6 @@ static int qcom_gpio_probe(struct udevice *dev)
+ 		return log_msg_ret("bad subtype", -ENXIO);
+ 	}
+ 
+-	plat->lv_mv_type = val == REG_SUBTYPE_GPIO_LV ||
+-			   val == REG_SUBTYPE_GPIO_MV;
+-
+ 	/*
+ 	 * Parse basic GPIO count specified via the gpio-ranges property
+ 	 * as specified in upstream devicetrees
+@@ -364,6 +361,10 @@ U_BOOT_DRIVER(qcom_pmic_gpio) = {
+ static const struct pinconf_param qcom_pmic_pinctrl_conf_params[] = {
+ 	{ "output-high", PIN_CONFIG_OUTPUT_ENABLE, 1 },
+ 	{ "output-low", PIN_CONFIG_OUTPUT, 0 },
++	{ "input-enable", PIN_CONFIG_INPUT_ENABLE, 1 },
++	{ "bias-pull-up", PIN_CONFIG_BIAS_PULL_UP, 0 },
++	{ "bias-disable", PIN_CONFIG_BIAS_DISABLE, REG_DIG_PULL_NO_PU },
++	{ "power-source", PIN_CONFIG_POWER_SOURCE, 0 },
+ };
+ 
+ static int qcom_pmic_pinctrl_get_pins_count(struct udevice *dev)
+@@ -386,9 +387,31 @@ static const char *qcom_pmic_pinctrl_get_pin_name(struct udevice *dev, unsigned
+ static int qcom_pmic_pinctrl_pinconf_set(struct udevice *dev, unsigned int selector,
+ 					 unsigned int param, unsigned int arg)
+ {
+-	/* We only support configuring the pin as an output, either low or high */
+-	return _qcom_gpio_set_direction(dev, selector, false,
+-					param == PIN_CONFIG_OUTPUT_ENABLE);
++	struct qcom_pmic_gpio_data *plat = dev_get_plat(dev);
++	u32 gpio_base = plat->pid + REG_OFFSET(selector);
++
++	switch (param) {
++	case PIN_CONFIG_OUTPUT_ENABLE:
++	case PIN_CONFIG_OUTPUT:
++		return _qcom_gpio_set_direction(dev, selector, false,
++						param == PIN_CONFIG_OUTPUT_ENABLE);
++	case PIN_CONFIG_INPUT_ENABLE:
++		if (!arg)
++			return -EINVAL;
++		return _qcom_gpio_set_direction(dev, selector, true, 0);
++	case PIN_CONFIG_BIAS_PULL_UP:
++		/* Match Linux's default 30 uA pull-up. */
++		return pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL, 0);
++	case PIN_CONFIG_BIAS_DISABLE:
++		return pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
++				     REG_DIG_PULL_NO_PU);
++	case PIN_CONFIG_POWER_SOURCE:
++		if (arg > 7)
++			return -EINVAL;
++		return pmic_reg_write(plat->pmic, gpio_base + REG_DIG_VIN_CTL, arg);
++	default:
++		return -ENOTSUPP;
++	}
+ }
+ 
+ static const char *qcom_pmic_pinctrl_get_function_name(struct udevice *dev, unsigned int selector)
+diff --git a/drivers/input/button_kbd.c b/drivers/input/button_kbd.c
+index 0a917ac8..08b5af98 100644
+--- a/drivers/input/button_kbd.c
++++ b/drivers/input/button_kbd.c
+@@ -72,29 +72,32 @@ int button_read_keys(struct input_config *input)
+ 	struct button_kbd_priv *priv = dev_get_priv(input->dev);
+ 	struct udevice *button_gpio_devp;
+ 	struct uclass *uc;
+-	int i = 0;
+-	u32 code, state, state_changed = 0;
++	int i = 0, count = 0;
++	int code, state;
+ 
+ 	uclass_id_foreach_dev(UCLASS_BUTTON, button_gpio_devp, uc) {
+ 		struct button_uc_plat *uc_plat = dev_get_uclass_plat(button_gpio_devp);
+ 		/* Ignore the top-level button node */
+ 		if (!uc_plat->label)
+ 			continue;
++		/* Keep the state index stable even if a button read fails. */
++		i++;
+ 		code = button_get_code(button_gpio_devp);
+-		if (!code)
++		if (code <= 0)
+ 			continue;
+ 
+ 		state = button_get_state(button_gpio_devp);
+-		state_changed = state != priv->old_state[i];
++		if (state != BUTTON_OFF && state != BUTTON_ON)
++			continue;
+ 
+-		if (state_changed) {
++		if (state != priv->old_state[i - 1]) {
+ 			debug("%s: %d\n", uc_plat->label, code);
+-			priv->old_state[i] = state;
+-			input_add_keycode(input, code, state);
++			priv->old_state[i - 1] = state;
++			/* input_add_keycode's last argument means release. */
++			count += input_add_keycode(input, code, state == BUTTON_OFF);
+ 		}
+-		i++;
+ 	}
+-	return 0;
++	return count;
+ }
+ 
+ static const struct keyboard_ops button_kbd_ops = {
+diff --git a/drivers/misc/qcom_geni.c b/drivers/misc/qcom_geni.c
+index a62ae6a2..1d010912 100644
+--- a/drivers/misc/qcom_geni.c
++++ b/drivers/misc/qcom_geni.c
+@@ -501,6 +501,7 @@ static int qcom_geni_fw_initialise(void)
+ 	void *fw_buf;
+ 	size_t fw_size = MAX_FW_BUF_SIZE;
+ 	struct geni_se_plat *plat;
++	bool saw_wrapper = false;
+ 
+ 	/* Find the first GENI SE wrapper that needs fw loading */
+ 	for (uclass_first_device(UCLASS_MISC, &geni_wrapper);
+@@ -508,13 +509,22 @@ static int qcom_geni_fw_initialise(void)
+ 	     uclass_next_device(&geni_wrapper)) {
+ 		if (device_get_uclass_id(geni_wrapper) == UCLASS_MISC &&
+ 		    !strcmp(geni_wrapper->driver->name, "geni-se-qup")) {
++			saw_wrapper = true;
+ 			plat = dev_get_plat(geni_wrapper);
+ 			if (plat->need_firmware_load)
+ 				break;
+ 		}
+ 	}
+ 	if (!geni_wrapper) {
+-		pr_err("GENI SE wrapper not found\n");
++		/*
++		 * No wrapper needing firmware is the normal case on boards
++		 * where XBL already loaded all SE firmware (e.g. TB710FU).
++		 * Only a missing geni-se-qup device is a real anomaly.
++		 */
++		if (!saw_wrapper)
++			pr_err("GENI SE wrapper not found\n");
++		else
++			debug("GENI SE firmware already loaded, nothing to do\n");
+ 		return 0;
+ 	}
+ 
+diff --git a/drivers/phy/qcom/Kconfig b/drivers/phy/qcom/Kconfig
+index 1fdadacc..955c2db5 100644
+--- a/drivers/phy/qcom/Kconfig
++++ b/drivers/phy/qcom/Kconfig
+@@ -70,3 +70,9 @@ config PHY_QCOM_USB_SS
+ 	help
+ 	  Enable this to support the Super-Speed USB transceiver on various
+ 	  Qualcomm chipsets.
++
++config PHY_QCOM_PM8550B_EUSB2
++	bool "Qualcomm PM8550B eUSB2 repeater (device mode)"
++	depends on PHY && ARCH_SNAPDRAGON && PMIC_QCOM
++	help
++	  PM8550B SPMI repeater using supplies initialized by ABL.
+diff --git a/drivers/phy/qcom/Makefile b/drivers/phy/qcom/Makefile
+index 714013dc..d318a5db 100644
+--- a/drivers/phy/qcom/Makefile
++++ b/drivers/phy/qcom/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2) += phy-qcom-snps-femto-v2.o
+ obj-$(CONFIG_PHY_QCOM_SNPS_EUSB2) += phy-qcom-snps-eusb2.o
+ obj-$(CONFIG_PHY_QCOM_USB_HS_28NM) += phy-qcom-usb-hs-28nm.o
+ obj-$(CONFIG_PHY_QCOM_USB_SS) += phy-qcom-usb-ss.o
++obj-$(CONFIG_PHY_QCOM_PM8550B_EUSB2) += phy-pm8550b-eusb2.o
+diff --git a/drivers/phy/qcom/phy-qcom-snps-eusb2.c b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+index 28502c46..cacdb43f 100644
+--- a/drivers/phy/qcom/phy-qcom-snps-eusb2.c
++++ b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+@@ -126,6 +126,7 @@ struct qcom_snps_eusb2_phy_priv {
+ 	void __iomem *base;
+ 	struct clk *ref_clk;
+ 	struct reset_ctl_bulk resets;
++	struct phy repeater;
+ };
+ 
+ static void qcom_snps_eusb2_hsphy_write_mask(void __iomem *base, u32 offset,
+@@ -295,19 +296,31 @@ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
+ 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
+ 	int ret;
+ 
+-	/* TODO Repeater */
++	ret = generic_phy_init(&qcom_snps_eusb2->repeater);
++	if (ret)
++		goto exit_repeater;
+ 
+-	clk_prepare_enable(qcom_snps_eusb2->ref_clk);
++	ret = clk_prepare_enable(qcom_snps_eusb2->ref_clk);
++	if (ret)
++		goto exit_repeater;
+ 
+ 	ret = reset_deassert_bulk(&qcom_snps_eusb2->resets);
+ 	if (ret)
+-		return ret;
++		goto disable_clock;
+ 
+ 	ret = qcom_snps_eusb2_usb_init(phy);
+ 	if (ret)
+-		return ret;
++		goto assert_reset;
+ 
+ 	return 0;
++
++assert_reset:
++	reset_assert_bulk(&qcom_snps_eusb2->resets);
++disable_clock:
++	clk_disable_unprepare(qcom_snps_eusb2->ref_clk);
++exit_repeater:
++	generic_phy_exit(&qcom_snps_eusb2->repeater);
++	return ret;
+ }
+ 
+ static int qcom_snps_eusb2_phy_power_off(struct phy *phy)
+@@ -317,7 +330,7 @@ static int qcom_snps_eusb2_phy_power_off(struct phy *phy)
+ 	reset_assert_bulk(&qcom_snps_eusb2->resets);
+ 	clk_disable_unprepare(qcom_snps_eusb2->ref_clk);
+ 
+-	return 0;
++	return generic_phy_exit(&qcom_snps_eusb2->repeater);
+ }
+ 
+ static int qcom_snps_eusb2_phy_probe(struct udevice *dev)
+@@ -342,7 +355,7 @@ static int qcom_snps_eusb2_phy_probe(struct udevice *dev)
+ 		return ret;
+ 	}
+ 
+-	return 0;
++	return generic_phy_get_by_index(dev, 0, &qcom_snps_eusb2->repeater);
+ }
+ 
+ static struct phy_ops qcom_snps_eusb2_phy_ops = {
+diff --git a/drivers/spmi/spmi-msm.c b/drivers/spmi/spmi-msm.c
+index b89dd0b4..99562124 100644
+--- a/drivers/spmi/spmi-msm.c
++++ b/drivers/spmi/spmi-msm.c
+@@ -95,12 +95,12 @@ struct msm_spmi_priv {
+ 
+ static u32 pmic_arb_fmt_cmd_v1(u8 opc, u8 sid, u8 pid, u8 off)
+ {
+-	return (opc << 27) | (sid << 20) | (pid << 12) | (off << 4) | 1;
++	return (opc << 27) | (sid << 20) | (pid << 12) | (off << 4);
+ }
+ 
+ static u32 pmic_arb_fmt_cmd_v2(u8 opc, u8 off)
+ {
+-	return (opc << 27) | (off << 4) | 1;
++	return (opc << 27) | (off << 4);
+ }
+ 
+ static int msm_spmi_write(struct udevice *dev, int usid, int pid, int off,
+diff --git a/drivers/ufs/ufs-qcom.c b/drivers/ufs/ufs-qcom.c
+index f5f5a6eb..a3c9bc13 100644
+--- a/drivers/ufs/ufs-qcom.c
++++ b/drivers/ufs/ufs-qcom.c
+@@ -316,7 +316,7 @@ static u32 ufs_qcom_get_core_clk_unipro_max_freq(struct ufs_hba *hba)
+ 		goto fallback;
+ 
+ 	/* Try parsing the opps */
+-	if (!ofnode_parse_phandle_with_args(node, "required-opps",
++	if (!ofnode_parse_phandle_with_args(node, "operating-points-v2",
+ 					    NULL, 0, 0, &opp_table) &&
+ 	    ofnode_device_is_compatible(opp_table.node, "operating-points-v2")) {
+ 		ofnode opp_node;
+diff --git a/drivers/usb/gadget/f_acm.c b/drivers/usb/gadget/f_acm.c
+index b6c11d97..b5d9bd9e 100644
+--- a/drivers/usb/gadget/f_acm.c
++++ b/drivers/usb/gadget/f_acm.c
+@@ -293,6 +293,10 @@ static void acm_rx_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	struct f_acm *f_acm = req->context;
+ 
++	/* Endpoint teardown must drain requests, not queue them again. */
++	if (req->status)
++		return;
++
+ 	buf_push(&f_acm->rx_buf, req->buf, req->actual);
+ 
+ 	/* Queue RX req again */
+@@ -451,6 +455,10 @@ static void acm_disable(struct usb_function *f)
+ {
+ 	struct f_acm *f_acm = func_to_acm(f);
+ 
++	f_acm->connected = false;
++	f_acm->handshake_bits = 0;
++	f_acm->tx_on = false;
++
+ 	usb_ep_disable(f_acm->ep_out);
+ 	usb_ep_disable(f_acm->ep_in);
+ 	usb_ep_disable(f_acm->ep_notify);
+@@ -493,11 +501,11 @@ static void __acm_tx(struct f_acm *f_acm)
+ 	do {
+ 		dm_usb_gadget_handle_interrupts(f_acm->udc);
+ 
+-		if (!(f_acm->handshake_bits & ACM_CTRL_DTR))
++		if (!f_acm->connected || !(f_acm->handshake_bits & ACM_CTRL_DTR))
+ 			break;
+ 
+ 		if (!f_acm->tx_on)
+-			continue;
++			break;
+ 
+ 		len = buf_pop(&f_acm->tx_buf, f_acm->req_in->buf, REQ_SIZE_MAX);
+ 		if (!len)
+@@ -511,22 +519,10 @@ static void __acm_tx(struct f_acm *f_acm)
+ 
+ 		f_acm->tx_on = false;
+ 
+-		/* Do not reset the watchdog, if TX is stuck there is probably
+-		 * a real issue.
+-		 */
++		/* A host may stop reading; leave pending TX for later polls. */
+ 	} while (1);
+ }
+ 
+-static bool acm_connected(struct stdio_dev *dev)
+-{
+-	struct f_acm *f_acm = stdio_to_acm(dev);
+-
+-	/* give a chance to process udc irq */
+-	dm_usb_gadget_handle_interrupts(f_acm->udc);
+-
+-	return f_acm->connected;
+-}
+-
+ static int acm_add(struct usb_configuration *c)
+ {
+ 	struct f_acm *f_acm;
+@@ -574,7 +570,7 @@ static int acm_stdio_tstc(struct stdio_dev *dev)
+ {
+ 	struct f_acm *f_acm = stdio_to_acm(dev);
+ 
+-	dm_usb_gadget_handle_interrupts(f_acm->udc);
++	__acm_tx(f_acm);
+ 
+ 	return (f_acm->rx_buf.size > 0);
+ }
+@@ -602,9 +598,7 @@ static void acm_stdio_putc(struct stdio_dev *dev, const char c)
+ 
+ 	buf_push(&f_acm->tx_buf, &c, 1);
+ 
+-	if (!f_acm->connected)
+-		return;
+-
++	/* Poll enumeration even before the host configures the function. */
+ 	__acm_tx(f_acm);
+ }
+ 
+@@ -619,9 +613,7 @@ static void acm_stdio_puts(struct stdio_dev *dev, const char *str)
+ 		buf_push(&f_acm->tx_buf, str++, 1);
+ 	}
+ 
+-	if (!f_acm->connected)
+-		return;
+-
++	/* Poll enumeration even before the host configures the function. */
+ 	__acm_tx(f_acm);
+ }
+ 
+@@ -651,12 +643,7 @@ static int acm_stdio_start(struct stdio_dev *dev)
+ 	else
+ 		return -ENODEV;
+ 
+-	while (!acm_connected(dev)) {
+-		if (ctrlc())
+-			return -ECANCELED;
+-
+-		schedule();
+-	}
++	/* USB diagnostics must not hold up boot when no host is attached. */
+ 
+ 	return 0;
+ }
+@@ -672,7 +659,7 @@ static int acm_stdio_stop(struct stdio_dev *dev)
+ 
+ int drv_usbacm_init(void)
+ {
+-	struct stdio_dev stdio;
++	struct stdio_dev stdio = { 0 };
+ 
+ 	strcpy(stdio.name, "usbacm");
+ 	stdio.flags = DEV_FLAGS_INPUT | DEV_FLAGS_OUTPUT;
+diff --git a/drivers/video/simplefb.c b/drivers/video/simplefb.c
+index 631ae00b..56f1362a 100644
+--- a/drivers/video/simplefb.c
++++ b/drivers/video/simplefb.c
+@@ -21,7 +21,7 @@ static int simple_video_probe(struct udevice *dev)
+ 	int ret;
+ 	fdt_addr_t base;
+ 	fdt_size_t size;
+-	u32 width, height, stride, rot;
++	u32 width, height, stride;
+ 	struct ofnode_phandle_args args;
+ 
+ 	ret = dev_read_phandle_with_args(dev, "memory-region", NULL, 0, 0, &args);
+@@ -62,14 +62,13 @@ static int simple_video_probe(struct udevice *dev)
+ 		log_err("%s: invalid width or height: %d\n", __func__, ret);
+ 		return ret ?: -EINVAL;
+ 	}
+-	ofnode_read_u32(node, "rot", &rot);
+-	uc_priv->rot = rot;
++	uc_priv->rot = ofnode_read_u32_default(node, "rot", 0);
+ 	uc_priv->xsize = width;
+ 	uc_priv->ysize = height;
+ 
+ 	/* Optional - in most cases, auto-calculation works */
+ 	ret = ofnode_read_u32(node, "stride", &stride);
+-	if (!ret || stride)
++	if (!ret && stride)
+ 		uc_priv->line_length = stride;
+ 
+ 	format = ofnode_read_string(node, "format");
+diff --git a/lib/efi_loader/efi_file.c b/lib/efi_loader/efi_file.c
+index 19b43c4a..c339a5ec 100644
+--- a/lib/efi_loader/efi_file.c
++++ b/lib/efi_loader/efi_file.c
+@@ -59,6 +59,19 @@ static int set_blk_dev(struct file_handle *fh)
+ 	return fs_set_blk_dev_with_part(fh->fs->desc, fh->fs->part);
+ }
+ 
++static bool is_read_only_fs(struct file_handle *fh)
++{
++	int type;
++
++	if (set_blk_dev(fh))
++		return false;
++	type = fs_get_type();
++	fs_close();
++	if (type == FS_TYPE_EXT && !IS_ENABLED(CONFIG_EXT4_WRITE))
++		return true;
++	return false;
++}
++
+ /**
+  * is_dir() - check if file handle points to directory
+  *
+@@ -288,6 +301,11 @@ efi_status_t efi_file_open_int(struct efi_file_handle *this,
+ 		goto out;
+ 	}
+ 
++	if ((open_mode & EFI_FILE_MODE_WRITE) && is_read_only_fs(fh)) {
++		ret = EFI_WRITE_PROTECTED;
++		goto out;
++	}
++
+ 	/* Open file */
+ 	*new_handle = file_open(fh->fs, fh, file_name, open_mode, attributes);
+ 	if (*new_handle) {
+@@ -920,7 +938,7 @@ static efi_status_t EFIAPI efi_file_getinfo(struct efi_file_handle *file,
+ 		/*
+ 		 * TODO: We cannot determine if the volume can be written to.
+ 		 */
+-		info->read_only = false;
++		info->read_only = is_read_only_fs(fh);
+ 		info->volume_size = part.size * part.blksz;
+ 		/*
+ 		 * TODO: We currently have no function to determine the free

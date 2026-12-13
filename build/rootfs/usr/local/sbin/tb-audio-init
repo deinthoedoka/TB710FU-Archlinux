@@ -28,4 +28,24 @@ for i in 0 1 2 3; do
 done
 $A name="aw_dev_0_volume" 10; $A name="aw_dev_1_volume" 10
 $A name="aw_dev_2_volume" 0;  $A name="aw_dev_3_volume" 0
+
+# Fallback recovery: if a user PipeWire/WirePlumber session raced with the
+# hw:0,0 primer above (EBUSY -> WirePlumber aborts node creation and stays on
+# auto_null without retrying), restart WirePlumber once after hw:0,0 is free.
+for rundir in /run/user/*; do
+  [ -S "$rundir/pipewire-0" ] || continue
+  uid=$(basename "$rundir")
+  case "$uid" in
+    ""|*[!0-9]*) continue ;;
+  esac
+  [ "$uid" -ge 1000 ] || continue
+  user=$(getent passwd "$uid" | cut -d: -f1)
+  [ -n "$user" ] || continue
+  if su - "$user" -c "XDG_RUNTIME_DIR=$rundir systemctl --user is-active -q wireplumber.service" 2>/dev/null; then
+    if ! su - "$user" -c "XDG_RUNTIME_DIR=$rundir pactl list short sinks 2>/dev/null" | grep -q "alsa_output.platform-sound"; then
+      echo "tb-audio-init: $user missing alsa_output.platform-sound sink, restarting wireplumber"
+      su - "$user" -c "XDG_RUNTIME_DIR=$rundir systemctl --user restart wireplumber.service" 2>/dev/null || true
+    fi
+  fi
+done
 exit 0

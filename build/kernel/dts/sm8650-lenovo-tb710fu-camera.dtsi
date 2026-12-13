@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo Xiaoxin Pad Pro GT (TB710FU) — camera wiring.
+ *
+ * Source of truth: the stock Android DTBO overlay that this board boots.
+ *   dtbo_a, table entry 18: model "Pineapple MTP", qcom,msm-id 0x2b8,
+ *   qcom,board-id <0x08 0x00> — the only camera-bearing overlay whose IDs
+ *   match the board DTB (also msm-id 0x2b8, board-id 0x08).
+ *   Decompiled: work/camera/dtbo-extract/ovl/18.dts, fragment@84 (cam_cci0)
+ *   and fragment@86 (cam_cci1).
+ *
+ * What the techpack overlay gives (CamX numbers, all reused verbatim):
+ *   rear main  OV13B10 : cci0 i2c-bus@1 (cci-master 1), MIF MCLK4 (gpio104),
+ *                        CAM_RESET0 = TLMM gpio82, CSIPHY4, 4 data lanes,
+ *                        vio=L4B(1.8) vdig=L11B(1.2) vana=L16B(2.8)
+ *                        vaf=L9B(2.8) v_custom1=L15B(1.8)
+ *                        AF actuator GT9772B on the same CCI bus
+ *   front      GC13A2 : cci0 i2c-bus@0 (cci-master 0), MCLK1 (gpio101),
+ *                        CAM_RESET4 = TLMM gpio7, CSIPHY1,
+ *                        vio=L4B vdig=L2G(1.1) vana=L14B
+ *                        v_custom1=L15B
+ *   macro      GC02M1 : cci1 i2c-bus@0 (cci-master 0), MCLK3 (gpio103),
+ *                        CAM_RESET3 = TLMM gpio109, CSIPHY3,
+ *                        vio=L4B vana=L14B v_custom1=L15B
+ *   CSIPHY rails: Android techpack uses csi-vdd-0p9 = L2I (0.88 V) and
+ *   csi-vdd-1p2 = L3I (1.2 V) for every PHY; mainline splits them per pair
+ *   (01 / 24 / 35 — see csiphy_res_sm8650[] in camss.c).
+ *   Clock rates in the overlay are 0x16e3600 = 24 MHz; the mainline
+ *   ov13b10 driver hard-requires 19.2 MHz (OV13B10_EXT_CLK), and the sensor
+ *   PLL is programmable, so the rear main keeps 19.2 MHz here.
+ *
+ * Reset polarity: the overlay's "cam_sensor_active_rstN" state is plain GPIO
+ * (bias-disable, no output level) and "suspend" has output-low; CamX drives
+ * the line high to release the sensor, i.e. XCLR is active low — hence
+ * GPIO_ACTIVE_LOW in the mainline nodes.
+ *
+ * The front GC13A2 is wired here for identification (see the node comment):
+ * slave address, chip ID and native resolution come out of the stock vendor
+ * blobs, so the only things still unknown are the MIPI lane count / link
+ * frequency and the streaming register tables.
+ *
+ * TODO: macro GC02M1 is not wired yet (same stage 3 pattern, self-written
+ * driver; slave 0x37, chip ID reg 0x00f0 = 0x02e0 from kc_/txd_gc02m1.bin).
+ * TODO: L14B is declared 3.2 V fixed and always-on as the touch VDD
+ * (inherited from tb321fu), while the techpack drives the same rail at 2.8 V
+ * for both GalaxyCore modules.  Confirm whether the touch tolerates 2.8 V
+ * before changing it; the front node reuses L14B as-is because the rail is
+ * already up at 3.2 V, so enabling it as a camera consumer changes nothing
+ * electrically.
+ * TODO: data-lanes/link-frequencies for the GalaxyCore parts are not in the
+ * techpack DT (CamX reads them from the sensor config blob); determine
+ * empirically when streaming is brought up.
+ */
+
+/* Rear main: OmniVision OV13B10, mainline driver drivers/media/i2c/ov13b10.c */
+&camss {
+	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
+	vdd-csiphy01-1p2-supply = <&vreg_l3i_1p2>;
+	vdd-csiphy24-0p9-supply = <&vreg_l2i_0p88>;
+	vdd-csiphy24-1p2-supply = <&vreg_l3i_1p2>;
+	vdd-csiphy35-0p9-supply = <&vreg_l2i_0p88>;
+	vdd-csiphy35-1p2-supply = <&vreg_l3i_1p2>;
+	status = "okay";
+
+	ports {
+		/* port@N == CSIPHY N (camss.c: port number is the PHY index). */
+		port@1 {
+			reg = <1>;
+
+			csiphy1_ep: endpoint {
+				bus-type = <4>;		/* MIPI D-PHY only */
+				data-lanes = <0 1 2 3>;	/* 4 data lanes (from stock bin) */
+				remote-endpoint = <&gc13a2_ep>;
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+
+			csiphy3_ep: endpoint {
+				bus-type = <4>;		/* MIPI D-PHY only */
+				data-lanes = <0>;	/* 1 data lane (from stock bin) */
+				remote-endpoint = <&gc02m1_ep>;
+			};
+		};
+
+		port@4 {
+			reg = <4>;
+
+			csiphy4_ep: endpoint {
+				bus-type = <4>;		/* MIPI D-PHY only */
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&ov13b10_ep>;
+			};
+		};
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci1 {
+	status = "okay";
+};
+
+/*
+ * Macro camera: GalaxyCore GC02M1, 2 MP RAW10 Bayer (1600x1200 @ 30fps,
+ * 800x600 @ 30fps).  Wired on CCI1 master 0 @ 0x37, MCLK3 (gpio103) 24 MHz,
+ * CAM_RESET3 = TLMM gpio109 (plain GPIO, active low), CSIPHY3 (1 data lane),
+ * dovdd=L4B(1.8V), avdd=L14B(2.8V), no separate DVDD rail.
+ */
+&cci1_i2c0 {
+	gc02m1: sensor@37 {
+		compatible = "galaxycore,gc02m1";
+		reg = <0x37>;			/* 8-bit 0x6e, from kc_/txd_gc02m1.bin */
+		orientation = <1>;		/* back */
+		rotation = <0>;
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <24000000>;
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam3_default>;	/* gpio103, "cam_mclk" */
+
+		dovdd-supply = <&vreg_l4b_1p8>;	/* cam_vio  L4B 1.8 V */
+		avdd-supply = <&vreg_l14b_2p8>;	/* cam_vana L14B 2.8 V */
+
+		port {
+			gc02m1_ep: endpoint {
+				bus-type = <4>;
+				data-lanes = <0>;
+				link-frequencies = /bits/ 64 <336000000 168000000>;
+				remote-endpoint = <&csiphy3_ep>;
+			};
+		};
+	};
+};
+
+/*
+ * Front camera: GalaxyCore GC13A2, 13 MP RAW10 Bayer (4208x3120 @ 30fps,
+ * 2104x1560 @ 30fps).  Wired on CCI0 master 0 @ 0x39, MCLK1 (gpio101) 19.2 MHz
+ * (from stock powerUp), CAM_RESET4 = TLMM gpio7 (egpio -> apps GPIO, active low),
+ * CSIPHY1 (4 data lanes), dovdd=L4B(1.8V), avdd=L14B(2.8V), dvdd=L2G(1.104V).
+ */
+&cci0_i2c0 {
+	gc13a2: sensor@39 {
+		compatible = "galaxycore,gc13a2";
+		reg = <0x39>;			/* 8-bit 0x72, from lce_/txd_gc13a2.bin */
+		orientation = <0>;		/* front */
+		rotation = <0>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_default>;	/* gpio101, "cam_mclk" */
+
+		avdd-supply = <&vreg_l14b_2p8>;	/* cam_vana L14B 2.8 V */
+		dvdd-supply = <&vreg_l2g_1p1>;	/* cam_vdig L2G  1.104 V */
+		dovdd-supply = <&vreg_l4b_1p8>;	/* cam_vio  L4B  1.8 V */
+
+		port {
+			gc13a2_ep: endpoint {
+				bus-type = <4>;
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <595200000 297600000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+};
+
+&cci0_i2c1 {
+	ov13b10: sensor@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;			/* slave-info block: 0x6c >> 1 */
+		orientation = <1>;		/* back */
+		rotation = <180>;
+		clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+		reset-gpios = <&tlmm 82 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam4_default>;	/* gpio104, "cam_aon_mclk4" */
+
+		/* OV13B10 mainline supply names.  Techpack rail names in
+		 * parentheses: dovdd=vio(L4B), avdd=vana(L16B), dvdd=vdig(L11B). */
+		dovdd-supply = <&vreg_l4b_1p8>;
+		avdd-supply = <&vreg_l16b_2p8>;
+		dvdd-supply = <&vreg_l11b_1p2>;
+
+		/* Autofocus actuator, bound as this sensor's lens. */
+		lens-focus = <&gt9772b_vcm>;
+
+		port {
+			ov13b10_ep: endpoint {
+				bus-type = <4>;
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <560000000>;
+				remote-endpoint = <&csiphy4_ep>;
+			};
+		};
+	};
+
+	/*
+	 * Autofocus VCM: Giantec GT9772B, register-compatible with the
+	 * Giantec/Dongwoon GT97xx family (10-bit DAC, 0x02 = PD/ring control,
+	 * 0x03/0x04 = D[9:8]/D[7:0]).
+	 *
+	 * Provenance:
+	 *   - techpack fragment@84 qcom,actuator0: cam_vaf = L9B at 2.8 V,
+	 *     119 mA, cci-master 1.  It carries no slave address: CamX reads
+	 *     the address from the sensor module blob, whose actuatorDriver
+	 *     section names "gt9772b".
+	 *   - 0x0c is the address that answered on this CCI bus in the
+	 *     power-window scans (work/camera/README.md C-3..C-8); no other
+	 *     camera device lives there.
+	 *   - The module's stock config also lists gt24p64g_ov13b10_eeprom as
+	 *     the module EEPROM (at24 compatible, address TODO on the board
+	 *     EEPROM node, not part of this change).
+	 */
+	gt9772b_vcm: lens@c {
+		compatible = "giantec,gt9772b";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l9b_2p8>;
+		status = "okay";
+	};
+};

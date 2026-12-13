@@ -1,0 +1,68 @@
+#!/bin/sh
+# TB710FU: bind the MTP gadget to the UDC once umtprd is ready.
+#
+# Respects /var/lib/tb-usb-mode/mode: if the user switched to "charge" mode,
+# do not bind the UDC on boot.
+
+G=/sys/kernel/config/usb_gadget/g1
+MODE_FILE=/var/lib/tb-usb-mode/mode
+READY_POLLS=150        # x 0.2s = 30s
+UDC_POLLS=30           # x 1s   = 30s
+
+gadget_udc() { cat "$G/UDC" 2>/dev/null; }
+
+# Respect persisted charge-only mode
+if [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = "charge" ]; then
+    echo "USB mode is set to charge-only ($MODE_FILE), skipping UDC bind"
+    exit 0
+fi
+
+# Never touch a live binding (e.g. initramfs NBD-root boot or manual run)
+if [ -n "$(gadget_udc)" ]; then
+    echo "gadget already bound to $(gadget_udc), leaving it alone"
+    exit 0
+fi
+
+if [ ! -d /sys/class/udc ]; then
+    echo "no /sys/class/udc at all, cannot bind" >&2
+    exit 1
+fi
+
+n=0
+while [ $n -lt $UDC_POLLS ] && [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; do
+    sleep 1; n=$((n+1))
+done
+UDC_NAME=$(ls /sys/class/udc 2>/dev/null | head -1)
+if [ -z "$UDC_NAME" ]; then
+    echo "no UDC registered after ${UDC_POLLS}s" >&2
+    exit 1
+fi
+
+if [ ! -e "$G/configs/c.1/ffs.mtp" ]; then
+    echo "ffs.mtp is not linked into c.1 - tb-mtp-gadget did not run?" >&2
+    exit 1
+fi
+
+# Wait for FunctionFS to report that umtprd wrote the descriptors.
+n=0
+while [ $n -lt $READY_POLLS ]; do
+    [ "$(cat "$G/functions/ffs.mtp/ready" 2>/dev/null)" = "1" ] && break
+    sleep 0.2; n=$((n+1))
+done
+if [ "$(cat "$G/functions/ffs.mtp/ready" 2>/dev/null)" != "1" ]; then
+    echo "ffs.mtp still not ready after $((READY_POLLS/5))s" >&2
+    echo "umtprd has not written its descriptors; NOT binding the UDC" >&2
+    exit 1
+fi
+
+echo "$UDC_NAME" > "$G/UDC"
+sleep 2
+
+state=$(cat "/sys/class/udc/$UDC_NAME/state" 2>/dev/null)
+speed=$(cat "/sys/class/udc/$UDC_NAME/current_speed" 2>/dev/null)
+echo "bound UDC=$UDC_NAME state=$state speed=$speed ffs_ready=$(cat "$G/functions/ffs.mtp/ready" 2>/dev/null)"
+
+case "$state" in
+    configured|not\ attached|addressed|default|powered) exit 0 ;;
+    *) echo "unexpected UDC state after bind: $state" >&2; exit 1 ;;
+esac

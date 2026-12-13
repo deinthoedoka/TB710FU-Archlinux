@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Expose TB710FU ABL splash framebuffer (3200x2000 ARGB8888 @ 0xD5100000)
+ * to U-Boot vidconsole and UEFI GOP (for systemd-boot menu rendering).
+ */
+/ {
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer@d5100000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0xd5100000 0 0x186a000>;
+			width = <3200>;
+			height = <2000>;
+			stride = <12800>;
+			format = "a8r8g8b8";
+			status = "okay";
+		};
+	};
+};

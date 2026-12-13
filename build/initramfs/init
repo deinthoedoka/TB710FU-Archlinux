@@ -2,14 +2,18 @@
 # TB710FU kShimC Linux initramfs, Arch Linux variant.
 #
 # Root search order:
-#   1. GPT partition named "arch" (carved from the tail of userdata on LUN0 by install_ufs.sh)
-#      - "steamos" is also accepted so the exact same Image+DTB+initramfs boots either system
+#   1. GPT partition named "userdata" ONLY — that is where the root lives on this
+#      board (single-system layout keeps the stock Android partition name; the whole userdata
+#      partition is the ext4 root, LABEL arch-root). A stock Android userdata is harmless:
+#      try_partition requires /sbin/init, which Android's /data never has.
+#      ("arch"/"steamos" carved-partition fallbacks were removed on 2026-11-27.)
 #   2. NBD disk from the host over USB (cmdline tb710fu.nbd), NCM with an RNDIS fallback
 #   3. /diag.sh telnet shell (nothing is written)
 #
-# Dropped vs the SteamOS init: the "ext4 at byte offset 10 GiB of super" fallback. That layout
-# wrote Linux inside the Android super partition region; on this port the root is always a real
-# GPT partition, and a stale super-offset root would corrupt ZUXOS. Never resurrect it.
+# NOTE: order was `arch steamos userdata` until 2026-11-26 — 30s wasted per boot here.
+# Dropped vs the SteamOS init: the "ext4 at byte offset 10 GiB of super" fallback (it wrote
+# Linux inside the Android super region; a stale super-offset root would corrupt ZUXOS).
+# Never resurrect it.
 /bin/busybox --install -s /bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /dev/pts /tmp /run /newroot; mount -t devpts devpts /dev/pts; mount -t configfs none /sys/kernel/config
@@ -36,8 +40,9 @@ switch_prep() {
   mount --move /dev /newroot/dev; mount --move /proc /newroot/proc; mount --move /sys /newroot/sys
 }
 
-# mainline Linux has no /dev/block/by-name, so partition names come from PARTNAME in uevent
-for want in arch steamos; do try_partition $want && break; done
+# mainline Linux has no /dev/block/by-name, so partition names come from PARTNAME in uevent.
+# Probe only "userdata" (the single-system Arch root partition on tb710fu).
+for want in userdata; do try_partition $want && break; done
 
 if grep -q tb710fu.nbd /proc/cmdline; then
   sh /nbdroot.sh && { switch_prep; exec switch_root /newroot /sbin/init; }

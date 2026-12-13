@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""TB710FU USB MTP manager:
+1. Watches org.freedesktop.login1 seat0 session lock state and automatically
+   runs `umtprd -cmd:lock` / `umtprd -cmd:unlock` (lock-screen protection).
+2. Exposes org.tb710fu.UsbMode on the system D-Bus for the GNOME Quick Settings
+   toggle to switch between MTP and charge-only modes and display live status.
+"""
+
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+BUS_NAME = "org.tb710fu.UsbMode"
+OBJ_PATH = "/org/tb710fu/UsbMode"
+IFACE_NAME = "org.tb710fu.UsbMode"
+
+MODE_DIR = "/var/lib/tb-usb-mode"
+MODE_FILE = os.path.join(MODE_DIR, "mode")
+GADGET_UDC = "/sys/kernel/config/usb_gadget/g1/UDC"
+UDC_BASE = "/sys/class/udc"
+UMTPRD_BIN = "/usr/local/bin/umtprd"
+MQUEUE_PATH = "/dev/mqueue/umtprd"
+
+INTROSPECTION_XML = f"""
+<node>
+  <interface name="{IFACE_NAME}">
+    <method name="GetStatus">
+      <arg type="s" name="mode" direction="out"/>
+      <arg type="s" name="state" direction="out"/>
+      <arg type="s" name="speed" direction="out"/>
+      <arg type="b" name="locked" direction="out"/>
+    </method>
+    <method name="SetMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <signal name="StatusChanged">
+      <arg type="s" name="mode"/>
+      <arg type="s" name="state"/>
+      <arg type="s" name="speed"/>
+      <arg type="b" name="locked"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+def log(msg: str) -> None:
+    print(f"tb-usb-mgr: {msg}", flush=True)
+
+
+def read_text(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def get_umtprd_pid() -> int:
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-x", "umtprd"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if out:
+            return int(out.splitlines()[0])
+    except Exception:
+        pass
+    return 0
+
+
+class UsbModeManager:
+    def __init__(self, conn: Gio.DBusConnection):
+        self.conn = conn
+        self.node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        self.switch_lock = threading.Lock()
+        self.last_umtprd_pid = 0
+        self.last_applied_lock = None
+        self.last_status = None
+
+        self._reg_id = conn.register_object(
+            OBJ_PATH,
+            self.node_info.interfaces[0],
+            self._on_method_call,
+            None,
+            None,
+        )
+
+        # Subscribe to logind session lock/unlock events
+        conn.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            None,
+            "org.freedesktop.login1.Session",
+            Gio.DBusSignalFlags.NONE,
+            self._on_session_props_changed,
+        )
+        for sig in ("Lock", "Unlock"):
+            conn.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Session",
+                sig,
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_lock_signal,
+            )
+        for sig in ("SessionNew", "SessionRemoved"):
+            conn.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                sig,
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_lock_signal,
+            )
+
+        # Initial sync & lightweight 2s status/PID monitor
+        GLib.idle_add(self._sync_all)
+        GLib.timeout_add_seconds(2, self._poll_tick)
+
+    def read_mode(self) -> str:
+        val = read_text(MODE_FILE, "mtp")
+        return "charge" if val == "charge" else "mtp"
+
+    def write_mode(self, mode: str) -> None:
+        os.makedirs(MODE_DIR, exist_ok=True)
+        tmp = MODE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(mode + "\n")
+        os.replace(tmp, MODE_FILE)
+
+    def read_udc_status(self) -> tuple[str, str]:
+        udc = read_text(GADGET_UDC)
+        if not udc:
+            return ("unbound", "UNKNOWN")
+        state = read_text(os.path.join(UDC_BASE, udc, "state"), "unknown")
+        speed = read_text(os.path.join(UDC_BASE, udc, "current_speed"), "UNKNOWN")
+        return (state, speed)
+
+    def is_screen_locked(self) -> bool:
+        """Return True if no unlocked seat0 user session exists."""
+        try:
+            res = self.conn.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None,
+                GLib.VariantType("(a(susso))"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            sessions = res.unpack()[0]
+            saw_seat0 = False
+            for _sid, uid, _user, seat, obj_path in sessions:
+                if seat != "seat0" or uid < 1000:
+                    continue
+                saw_seat0 = True
+                prop = self.conn.call_sync(
+                    "org.freedesktop.login1",
+                    obj_path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.login1.Session", "LockedHint")),
+                    GLib.VariantType("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+                locked_hint = bool(prop.unpack()[0])
+                if not locked_hint:
+                    return False
+            # If we saw seat0 sessions and all are locked, or no user session yet -> locked
+            return True if saw_seat0 or not saw_seat0 else True
+        except Exception as e:
+            log(f"is_screen_locked query failed: {e}")
+            return True
+
+    def apply_mtp_lock(self, locked: bool, force: bool = False) -> None:
+        pid = get_umtprd_pid()
+        if pid == 0 or not os.path.exists(MQUEUE_PATH):
+            self.last_umtprd_pid = 0
+            self.last_applied_lock = None
+            return
+
+        if not force and pid == self.last_umtprd_pid and self.last_applied_lock == locked:
+            return
+
+        cmd = "-cmd:lock" if locked else "-cmd:unlock"
+        try:
+            r = subprocess.run(
+                [UMTPRD_BIN, cmd],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0:
+                self.last_umtprd_pid = pid
+                self.last_applied_lock = locked
+                log(f"applied {cmd} (pid={pid})")
+            else:
+                log(f"failed {cmd} rc={r.returncode}: {r.stderr.strip()}")
+        except Exception as e:
+            log(f"error running {cmd}: {e}")
+
+    def current_status(self) -> tuple[str, str, str, bool]:
+        mode = self.read_mode()
+        state, speed = self.read_udc_status()
+        locked = self.is_screen_locked()
+        return (mode, state, speed, locked)
+
+    def _emit_if_changed(self, status: tuple[str, str, str, bool]) -> None:
+        if status != self.last_status:
+            self.last_status = status
+            try:
+                self.conn.emit_signal(
+                    None,
+                    OBJ_PATH,
+                    IFACE_NAME,
+                    "StatusChanged",
+                    GLib.Variant("(sssb)", status),
+                )
+            except Exception as e:
+                log(f"emit StatusChanged failed: {e}")
+
+    def _sync_all(self) -> bool:
+        status = self.current_status()
+        mode, _state, _speed, locked = status
+        if mode == "mtp":
+            self.apply_mtp_lock(locked)
+        self._emit_if_changed(status)
+        return False
+
+    def _poll_tick(self) -> bool:
+        self._sync_all()
+        return True
+
+    def _on_session_props_changed(self, _conn, _sender, _path, _iface, _sig, params):
+        try:
+            _iface_name, changed, _inv = params.unpack()
+            if "LockedHint" in changed or "Active" in changed:
+                GLib.idle_add(self._sync_all)
+        except Exception:
+            pass
+
+    def _on_lock_signal(self, _conn, _sender, _path, _iface, _sig, _params):
+        GLib.idle_add(self._sync_all)
+
+    def _do_set_mode(self, mode: str, invocation: Gio.DBusMethodInvocation) -> None:
+        ok = False
+        msg = ""
+        with self.switch_lock:
+            try:
+                self.write_mode(mode)
+                if mode == "charge":
+                    subprocess.run(
+                        ["systemctl", "stop", "tb-usb-mtp.service", "tb-mtp.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    # Fallback: ensure UDC is unbound
+                    if read_text(GADGET_UDC):
+                        try:
+                            with open(GADGET_UDC, "w", encoding="utf-8") as f:
+                                f.write("\n")
+                        except OSError:
+                            pass
+                    self.last_umtprd_pid = 0
+                    self.last_applied_lock = None
+                    ok = True
+                    msg = "switched to charge-only"
+                else:
+                    r1 = subprocess.run(
+                        ["systemctl", "start", "tb-mtp.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    r2 = subprocess.run(
+                        ["systemctl", "start", "tb-usb-mtp.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    if r1.returncode != 0 or r2.returncode != 0:
+                        ok = False
+                        msg = (r1.stderr + " " + r2.stderr).strip() or "systemctl start failed"
+                    else:
+                        # Wait briefly for mqueue then sync lock state
+                        for _ in range(20):
+                            if os.path.exists(MQUEUE_PATH) and get_umtprd_pid() > 0:
+                                break
+                            time.sleep(0.1)
+                        locked = self.is_screen_locked()
+                        self.apply_mtp_lock(locked, force=True)
+                        ok = True
+                        msg = "switched to mtp"
+                log(f"SetMode({mode}) -> ok={ok} ({msg})")
+            except Exception as e:
+                ok = False
+                msg = str(e)
+                log(f"SetMode({mode}) exception: {e}")
+
+        def finish():
+            self._sync_all()
+            invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
+            return False
+
+        GLib.idle_add(finish)
+
+    def _on_method_call(
+        self, _conn, _sender, _path, _iface, method_name, params, invocation
+    ):
+        if method_name == "GetStatus":
+            status = self.current_status()
+            invocation.return_value(GLib.Variant("(sssb)", status))
+        elif method_name == "SetMode":
+            mode = params.unpack()[0]
+            if mode not in ("mtp", "charge"):
+                invocation.return_value(
+                    GLib.Variant("(bs)", (False, f"invalid mode: {mode}"))
+                )
+                return
+            t = threading.Thread(
+                target=self._do_set_mode, args=(mode, invocation), daemon=True
+            )
+            t.start()
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown method {method_name}",
+            )
+
+
+def main() -> int:
+    loop = GLib.MainLoop()
+    mgr_holder = {}
+
+    def on_bus_acquired(conn, _name):
+        mgr_holder["mgr"] = UsbModeManager(conn)
+        log("D-Bus object registered")
+
+    def on_name_acquired(_conn, name):
+        log(f"acquired bus name {name}")
+
+    def on_name_lost(_conn, name):
+        log(f"lost bus name {name}, exiting")
+        loop.quit()
+
+    owner_id = Gio.bus_own_name(
+        Gio.BusType.SYSTEM,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.NONE,
+        on_bus_acquired,
+        on_name_acquired,
+        on_name_lost,
+    )
+
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        Gio.bus_unown_name(owner_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

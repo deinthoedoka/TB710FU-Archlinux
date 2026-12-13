@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lenovo Xiaoxin Pad Pro GT (TB710FU / Qualcomm SM8650) U-Boot boot firmware DT.
+ * Minimal hardware set for fast UEFI boot: UFS storage, USB2 peripheral (ACM/fastboot),
+ * PMIC/GPIO physical buttons, and preserved ABL reserved-memory regions.
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/gpio/gpio.h>
+#include "sm8650.dtsi"
+#include "pm8550.dtsi"
+#include "pm8550b.dtsi"
+#define PMK8550VE_SID 8
+#include "pm8550ve.dtsi"
+#include "pm8550vs.dtsi"
+#include "pmk8550.dtsi"
+
+/ {
+	model = "Lenovo Xiaoxin Pad Pro GT (TB710FU)";
+	compatible = "lenovo,tb710fu", "qcom,sm8650";
+
+	arch_timer: timer { };
+
+	reserved-memory {
+		lost-reg-mem@9b09c000 {
+			reg = <0 0x9b09c000 0 0x4000>;
+			no-map;
+		};
+
+		ramoops@ac300000 {
+			compatible = "ramoops";
+			reg = <0 0xac300000 0 0x100000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x80000>;
+			mem-type = <0>;
+			ecc-size = <0x10>;
+			no-map;
+		};
+
+		kshim-firmware@d4e23000 {
+			reg = <0 0xd4e23000 0 0x2dd000>;
+			no-map;
+		};
+
+		splash_region@d5100000 {
+			reg = <0 0xd5100000 0 0x1900000>;
+			no-map;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_up_n>;
+
+		key-volume-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+/* Keep the reservation, but do not touch modem memory during boot bring-up. */
+&rmtfs_mem {
+	status = "disabled";
+};
+
+&xo_board {
+	clock-frequency = <76800000>;
+};
+
+&sleep_clk {
+	clock-frequency = <32768>;
+};
+
+/* Firmware-owned TLMM pins from TB710FU stock DT. */
+&tlmm {
+	gpio-reserved-ranges = <32 8>, <74 1>;
+};
+
+&pm8550_gpios {
+	volume_up_n: volume-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		bias-pull-up;
+		input-enable;
+		power-source = <1>;
+	};
+};
+
+&pon_pwrkey {
+	linux,code = <KEY_POWER>;
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/* ABL supplies the rails; boot firmware leaves those votes intact. */
+&usb_1_hsphy {
+	phys = <&pm8550b_eusb2_repeater>;
+	status = "okay";
+};
+
+&usb_1 {
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	qcom,select-utmi-as-pipe-clk;
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	status = "okay";
+};
+
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	status = "okay";
+};

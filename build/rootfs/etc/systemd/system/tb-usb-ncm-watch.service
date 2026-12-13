@@ -1,5 +1,14 @@
 [Unit]
-Description=TB710FU USB NCM carrier watchdog (rebind UDC when stuck)
+# 2026-11-27: DISABLED ON PURPOSE. This carrier watchdog was the root cause of
+# the "MTP device disappears every 45 seconds" bug. Windows ships no CDC-NCM
+# driver, so usb0 sat at NO-CARRIER forever; the watchdog read that as "gadget
+# stuck" and rebound the UDC every 45s, killing the MTP session each time.
+#
+# The gadget is MTP-only now (tb-usb-mtp), so there is no NCM link to watch.
+# The watchdog script is kept for rollback only; install_payload.sh no longer
+# enables it. Do not re-enable without also restoring ncm.usb0 in the gadget.
+Description=TB710FU USB NCM carrier watchdog (DISABLED, superseded by MTP-only gadget)
+ConditionPathExists=/etc/tb-usb-ncm-watch.allow
 After=tb-usb-ncm.service
 Wants=tb-usb-ncm.service
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- 自动亮度：Adwaita Symbolic 风格，8 道圆头光芒 + 中心镂空字母 A -->
+  <g fill="#2e3436">
+    <!-- 8 方向圆头光芒（与原生 display-brightness-symbolic 同基因） -->
+    <rect x="7.1" y="0.3" width="1.8" height="2.4" rx="0.9"/>
+    <rect x="7.1" y="13.3" width="1.8" height="2.4" rx="0.9"/>
+    <rect x="0.3" y="7.1" width="2.4" height="1.8" rx="0.9"/>
+    <rect x="13.3" y="7.1" width="2.4" height="1.8" rx="0.9"/>
+    <rect x="7.1" y="0.3" width="1.8" height="2.4" rx="0.9" transform="rotate(45 8 8)"/>
+    <rect x="7.1" y="0.3" width="1.8" height="2.4" rx="0.9" transform="rotate(135 8 8)"/>
+    <rect x="7.1" y="0.3" width="1.8" height="2.4" rx="0.9" transform="rotate(225 8 8)"/>
+    <rect x="7.1" y="0.3" width="1.8" height="2.4" rx="0.9" transform="rotate(315 8 8)"/>
+    <!-- 实心太阳圆 + 居中镂空清晰字母 A -->
+    <path fill-rule="evenodd" d="M8 3.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 1.65 2.25 5.35H9.12l-.46-1.15H7.34l-.46 1.15H5.75Zm0 1.6-.52 1.8h1.04Z"/>
+  </g>
+</svg>

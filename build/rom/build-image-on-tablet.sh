@@ -14,7 +14,9 @@
 set -euo pipefail
 
 IMG=${IMG:-/root/rom-build/arch-root.img}
-SIZE=${SIZE:-22G}
+# 26 GiB: the live system minus the excluded apps / cell data / games is ~20 GiB
+# (v3 keeps the development packages, unlike v2.0).
+SIZE=${SIZE:-26G}
 MNT=${MNT:-/mnt/build}
 STAGE=${STAGE:-/root/rom-stage}
 LIVE_HOME=/home/alarm
@@ -23,7 +25,8 @@ say() { echo "== $*"; }
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 for f in "$STAGE"/boot/boot_arch.img "$STAGE"/boot/boot_zui.img \
          "$STAGE"/boot/boot_single.img "$STAGE"/clean-rootfs.sh \
-         "$STAGE"/tb-install-run "$STAGE"/tb-installer.service; do
+         "$STAGE"/tb-install-run "$STAGE"/tb-installer.service \
+         "$STAGE"/tb-verify-clean.sh "$STAGE"/tb-prepare-reinstall.sh; do
   [ -f "$f" ] || { echo "missing staging file: $f"; exit 1; }
 done
 
@@ -95,6 +98,10 @@ mount --bind /run "$MNT/run"
 chroot "$MNT" /bin/bash /root/clean-rootfs.sh
 rm -f "$MNT/root/clean-rootfs.sh"
 
+say "install the first-boot cleanliness verifier into the image"
+install -Dm755 "$STAGE/tb-verify-clean.sh" "$MNT/usr/local/bin/tb-verify-clean.sh"
+install -Dm755 "$STAGE/tb-prepare-reinstall.sh" "$MNT/usr/local/bin/tb-prepare-reinstall.sh"
+
 say "copy the Steam client tree (games/account data excluded)"
 install -d -o 1000 -g 1000 "$MNT/home/alarm/.local/share/Steam"
 rsync -aHAX --numeric-ids \
@@ -151,6 +158,22 @@ say "final sanity checks"
 [ ! -d "$MNT/home/alarm/.mozilla" ] || { echo "Firefox profile leaked"; exit 1; }
 [ ! -e "$MNT/home/alarm/.ssh/id_ed25519" ] || { echo "user SSH key leaked"; exit 1; }
 grep -q '^LABEL=arch-root' "$MNT/etc/fstab" || { echo "bad fstab"; exit 1; }
+
+say "image capacity guard"
+PCT=$(df -P "$MNT" | awk 'NR==2{gsub("%","",$5); print $5}')
+[ "${PCT:-100}" -le 85 ] || { echo "image usage ${PCT}% — raise SIZE"; exit 1; }
+echo "image usage ${PCT}%"
+
+say "Steam privacy and game assertions (v3: no games ship)"
+STEAM=$MNT/home/alarm/.local/share/Steam
+if [ -n "$(ls -A "$STEAM/steamapps" 2>/dev/null)" ]; then echo "Steam games leaked"; exit 1; fi
+for f in userdata config appcache logs depotcache dumps registry.vdf loginvdf; do
+  if [ -e "$STEAM/$f" ]; then echo "Steam personal data leaked: $f"; exit 1; fi
+done
+if find "$STEAM" -maxdepth 2 -name 'ssfn*' 2>/dev/null | grep -q .; then echo "Steam ssfn token leaked"; exit 1; fi
+
+say "run the packaged verifier inside the image"
+chroot "$MNT" /usr/local/bin/tb-verify-clean.sh
 
 sync
 umount "$MNT/run" "$MNT/dev" "$MNT/sys" "$MNT/proc" 2>/dev/null || true

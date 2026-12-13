@@ -1,0 +1,12 @@
+{
+  "uuid": "tb-als-toggle@tb710fu",
+  "name": "TB710FU 自动亮度开关",
+  "description": "在快捷设置里加一个「自动亮度」开关，位置紧跟手电筒按钮下方。开关直接绑定 org.gnome.settings-daemon.plugins.power 的 ambient-enabled 键，与「设置 → 电源 → 自动屏幕亮度」同一个开关。",
+  "shell-version": [
+    "51"
+  ],
+  "session-modes": [
+    "user"
+  ],
+  "version": 1
+}

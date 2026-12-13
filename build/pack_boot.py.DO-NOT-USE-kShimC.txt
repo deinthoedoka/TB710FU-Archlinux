@@ -1,0 +1,17 @@
+DO NOT USE THIS SCRIPT FOR tb710fu FASTBOOT ROM PACKAGES.
+
+User requirement (2026-11-27, verbatim): "我不要kshimc，我要的是uboot"
+                                        "形成记忆，不得使用kshimc任何引导"
+
+This script produces a kShimC + DualBootKernelPatcher (DBKP) PackedKernel:
+  U-Boot is NOT involved, and the boot_a payload is 60-85 MiB of shim + stock GKI
+  + Arch Image + DTB stuffed into one container with a kShimC boot menu.
+
+The ONLY sanctioned tool is:
+  build/uboot/scripts/pack_uboot_bootimg.py
+
+Acceptance check before shipping any boot_a.img:
+  strings boot_a.img | grep -c "U-Boot"   -> must be > 0
+  strings boot_a.img | grep -c "kShimC"   -> must be 0
+  kernel_size in the boot header          -> ~1.5 MiB (NOT 60-85 MiB)
+  reference sha256                        -> d859faf0... (== live /dev/sde11)

@@ -16,17 +16,17 @@ export HOME=/root
 
 say() { echo "== $*"; }
 
-say "remove applications and build-only packages"
-# linux-firmware is a dependency of linux-aarch64 in some trees; keep it explicit.
-pacman -D --asexplicit linux-firmware diffutils kmod file findutils gawk grep gzip sed tar coreutils util-linux systemd >/dev/null 2>&1 || true
+say "remove only the excluded applications"
+# v3 requirement: KEEP every other application, including development packages
+# (dart / lazarus / meson / ninja / pkgconf / fakeroot stay; lsof stays — Steam
+# UI refuses its websocket endpoints without it).  Only the four excluded apps
+# and dead legacy entries are removed here.
+pacman -D --asexplicit linux-firmware diffutils kmod file findutils gawk grep gzip sed tar coreutils util-linux systemd lsof >/dev/null 2>&1 || true
 pkgs="
 linux-latest linux-aarch64
-linuxqq wechat-bin
+linuxqq wechat-bin localsend-bin zcode
 libreoffice-fresh-zh-cn libreoffice-fresh
 mpv
-cmake gcc make meson ninja rust go fakeroot pkgconf intltool
-extra-cmake-modules gobject-introspection nlohmann-json
-dart
 "
 for p in $pkgs; do
   pacman -Qq "$p" >/dev/null 2>&1 || continue
@@ -34,13 +34,6 @@ for p in $pkgs; do
 done
 for p in $(pacman -Qq | grep '^vlc' || true); do
   pacman -Rns --noconfirm "$p" || echo "   kept $p"
-done
-# Second pass: the first pacman loop can lose a transaction to a hook/post-transaction
-# failure.  These are pure build tools and are safe to retry.
-for p in cmake gcc make meson ninja rust go fakeroot pkgconf intltool \
-         extra-cmake-modules gobject-introspection nlohmann-json patch lsof strace bc; do
-  pacman -Qq "$p" >/dev/null 2>&1 || continue
-  pacman -Rns --noconfirm "$p" >/dev/null 2>&1 || true
 done
 
 # Do NOT mass-remove orphans: Shelly and the port binaries were installed by hand, so
@@ -83,6 +76,20 @@ mkdir -p /var/lib/droidloom/users
 rm -rf /var/log/* /var/cache/* /var/tmp/* /tmp/* 2>/dev/null || true
 mkdir -p /var/log /var/cache/pacman/pkg /var/tmp /tmp
 chmod 1777 /var/tmp /tmp
+# shelly refuses to create its own cache/build dirs and its root-side sessions
+# recreate /var/log/shelly.log as root:root 0600, poisoning every later alarm
+# build with AccessDenied ("buildfailed" in the UI).  Ship a tmpfiles.d rule so
+# every boot re-creates the missing dirs with the right ownership (2026-11-17).
+cat > /usr/lib/tmpfiles.d/shelly-dirs.conf <<'EOF'
+d /var/cache/pacman/pkg      0755 root  root  - -
+d /var/cache/shelly          0755 root  root  - -
+d /var/cache/shelly/packages 0755 alarm alarm - -
+d /var/cache/shelly/sources  0755 alarm alarm - -
+d /var/tmp/shellybuild       0755 alarm alarm - -
+d /var/log/shelly            0755 root  root  - -
+d /var/log/shelly/build      0755 alarm alarm - -
+f /var/log/shelly.log        0644 alarm alarm - -
+EOF
 rm -f /var/lib/systemd/random-seed
 rm -rf /etc/NetworkManager/system-connections/*
 rm -f /etc/ssh/ssh_host_*
@@ -97,6 +104,9 @@ rm -f /etc/systemd/user/tb-als.service.kde.bak-*
 
 say "hostname, hosts, fstab, locale"
 echo tb710fu > /etc/hostname
+# The live system may carry the Steamcommunity302 (#S302) hosts block (its marker
+# lines at minimum).  It hijacks Steam login/CDN hosts to 127.0.0.1 — never ship it.
+sed -i '/# S302 BEGIN/,/# S302 END/d' /etc/hosts 2>/dev/null || true
 grep -q steamloopback.host /etc/hosts || echo '127.0.0.1 steamloopback.host' >> /etc/hosts
 printf 'LABEL=arch-root  /  ext4  rw,noatime  0 1\n' > /etc/fstab
 # The GNOME session uses the Chinese locale on this port; keep it.
@@ -247,9 +257,11 @@ systemctl enable tb-installer.service >/dev/null 2>&1 || true
 # stays enabled so the user only needs "systemctl enable --now sshd" later.
 systemctl enable sshdgenkeys.service >/dev/null 2>&1 || true
 systemctl disable sshd.service >/dev/null 2>&1 || true
-# The installed system does not need the USB-NCM debug gadget (the installer
-# initramfs has its own copy); keep the units, just do not start them.
-systemctl disable tb-usb-ncm-watch.service tb-usb-ncm.service >/dev/null 2>&1 || true
+# MTP rides on the tb-usb-ncm composite gadget: tb-usb-ncm is the ONLY place
+# that binds the UDC (tb-mtp.service just mounts functionfs and runs umtprd).
+# Disabling ncm here silently killed MTP enumeration in v3.0 (2026-11-17) --
+# keep both enabled; NCM is also the wired-ssh channel (172.16.42.1).
+systemctl enable tb-mtp.service tb-usb-ncm.service tb-usb-ncm-watch.service >/dev/null 2>&1 || true
 # Not used by this image (normal /home/alarm).
 systemctl disable systemd-homed.service systemd-homed-activate.service >/dev/null 2>&1 || true
 # The 1 Hz debug watcher (loginctl every second) must not ship.
@@ -300,6 +312,37 @@ say "sanity checks"
 [ ! -d /home/alarm/.mozilla ] || { echo "Firefox profile leaked"; exit 1; }
 [ ! -e /home/alarm/.ssh/id_ed25519 ] || { echo "user SSH key leaked"; exit 1; }
 grep -q '^LABEL=arch-root' /etc/fstab || { echo "bad fstab"; exit 1; }
+
+say "v3 exclusion and privacy assertions"
+for p in localsend-bin linuxqq zcode; do
+  if pacman -Qq "$p" >/dev/null 2>&1; then echo "excluded package still installed: $p"; exit 1; fi
+done
+for f in /opt/localsend /opt/QQ /opt/ZCode /usr/bin/zcode \
+         /usr/share/applications/localsend.desktop /usr/share/applications/qq.desktop \
+         /usr/share/applications/zcode.desktop \
+         /usr/lib/denial /usr/bin/deniald /usr/bin/denial-session \
+         /home/alarm/.zcode /home/alarm/.config/QQ \
+         /home/alarm/.local/share/org.localsend.localsend_app \
+         /home/alarm/.config/mozilla /home/alarm/.cache/mozilla \
+         /home/alarm/.config/dconf/user; do
+  if [ -e "$f" ]; then echo "excluded/personal residue: $f"; exit 1; fi
+done
+if [ -n "$(ls -A /etc/NetworkManager/system-connections 2>/dev/null)" ]; then
+  echo "Wi-Fi configurations leaked"; exit 1
+fi
+if [ -n "$(ls -A /var/lib/bluetooth 2>/dev/null)" ]; then
+  echo "Bluetooth pairings leaked"; exit 1
+fi
+if find /var/lib/droidloom/users -mindepth 2 ! -type d 2>/dev/null | grep -q .; then
+  echo "droidloom Android cell data leaked"; exit 1
+fi
+if grep -qi 'S302' /etc/hosts 2>/dev/null; then
+  echo "hosts still carries the Steamcommunity302 block"; exit 1
+fi
+# The first-boot verifier ships inside the image (installed by the build script).
+if [ -x /usr/local/bin/tb-verify-clean.sh ]; then
+  /usr/local/bin/tb-verify-clean.sh || { echo "tb-verify-clean.sh failed"; exit 1; }
+fi
 
 say "normalize world-writable directories (the live /usr was 777)"
 find / -xdev -type d -perm -0002 ! -path /tmp ! -path /var/tmp -exec chmod go-w {} + 2>/dev/null || true

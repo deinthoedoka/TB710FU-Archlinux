@@ -7,16 +7,26 @@
 /build/firmware/*
 !/build/firmware/README.md
 
-# stray binaries
+# stray binaries and prebuilt artifacts
 *.img
 *.ko
 *.o
 *.so
+*.so.*
 *.tar
 *.tar.gz
 *.tar.xz
+*.tar.zst
 *.zip
+*.7z
 *.AppImage
+*.onnx
+*.apk
+*.deb
+*.dtb
+*.dtbo
+*.orig
+*.bak*
 
 # python
 __pycache__/
@@ -27,6 +37,12 @@ __pycache__/
 deploy/r26-compositor/deniald
 deploy/power-key/test/uinput-key
 deploy/refresh-mode/test/test_refreshcap
+build/rootfs/usr/local/bin/umtprd
+deploy/hw-info/files/usr/local/bin/tb-hwinfo-verify
+deploy/hw-info/files/usr/local/bin/tb-libgtop-cpu-verify
+deploy/rotate-threshold/files/usr/local/lib/tb-iio-sensor-proxy
+deploy/dexhid/files/usr/bin/dexhid
+deploy/dp-cast/kernel-patch/Image
 
 # runtime / editor leftovers
 nbd-server.pid
