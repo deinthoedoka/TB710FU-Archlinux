@@ -12,6 +12,10 @@ iio-sensor-proxy 只有在有客户端 ClaimLight()/ClaimAccelerometer() 时才�
     会被当成 no-op 记下来，之后即使传感器出现了也不会开始收数据（GNOME 的
     mutter 就是这样丢掉自动旋转的）。所以 claim 后要确认 Has* 为真，否则换
     连接重试。
+  * 竞态兜底：开机时若加速度计先于光感就绪，iio-sensor-proxy 枚举到 1 个
+    传感器后不会退出重试，从此整次开机漏掉光感（light=False accel=True）。
+    连续两次检测到传感器不全时自动重启一次 iio-sensor-proxy 并重新认领，
+    不阻塞开机流程。
   * iio-sensor-proxy 重启（升级/崩溃/udev 拔出设备）会让所有 claim 失效，
     所以这里监听 name owner，服务一回来就重新 claim。
 
@@ -20,6 +24,7 @@ iio-sensor-proxy 只有在有客户端 ClaimLight()/ClaimAccelerometer() 时才�
 收到 AccelerometerOrientation 的变化并自动旋转。
 """
 
+import subprocess
 import sys
 
 import gi
@@ -33,16 +38,32 @@ PATH = '/net/hadess/SensorProxy'
 IFACE = 'net.hadess.SensorProxy'
 ADDRESS = 'unix:path=/run/dbus/system_bus_socket'
 
-FIRST_DELAY_S = 6         # 等 iio-sensor-proxy / DSP 把传感器注册好
+FIRST_DELAY_S = 3           # 等 iio-sensor-proxy / DSP 把传感器注册好
 RETRY_S = 3
-MAX_ATTEMPTS = 20         # 约一分钟
+RESTART_AFTER_ATTEMPTS = 2  # 连续 2 次传感器不全则触发重启 iio-sensor-proxy
+MAX_RESTARTS = 4            # 单轮恢复最多重启 4 次，避免硬件异常死循环
+MAX_ATTEMPTS = 20           # 兜底尝试上限
 
 state = {
     'attempts': 0,
+    'restarts': 0,
+    'timer_id': 0,
     'conn': None,
     'proxy': None,
     'done': False,
 }
+
+
+def cancel_timer():
+    if state['timer_id']:
+        GLib.source_remove(state['timer_id'])
+        state['timer_id'] = 0
+
+
+def schedule_tick(delay_s):
+    cancel_timer()
+    state['timer_id'] = GLib.timeout_add_seconds(delay_s, tick)
+
 
 def has_props(proxy):
     """读取 HasAmbientLight / HasAccelerometer（缓存属性可能过期，显式 Get）。"""
@@ -84,8 +105,21 @@ def drop_claim():
     state.update(conn=None, proxy=None, done=False)
 
 
+def restart_sensor_proxy():
+    """非阻塞重启 iio-sensor-proxy，让它重新扫描已就绪的 SSC 传感器。"""
+    state['restarts'] += 1
+    print('tb-als-claim: restarting iio-sensor-proxy.service (%d/%d)'
+          % (state['restarts'], MAX_RESTARTS), flush=True)
+    try:
+        subprocess.run(
+            ['systemctl', 'restart', '--no-block', 'iio-sensor-proxy.service'],
+            timeout=5, check=False)
+    except Exception as error:
+        print('tb-als-claim: restart iio-sensor-proxy 失败: %s' % error, flush=True)
+
+
 def claim_round():
-    """返回 True 表示两个 claim 都成功且传感器都存在。"""
+    """返回 (ok, props)。ok=True 表示两个 claim 都成功且传感器都存在。"""
     conn, proxy = make_claim()
     props = has_props(proxy)
     ok = True
@@ -100,10 +134,10 @@ def claim_round():
             print('tb-als-claim: %s 失败: %s' % (method, error), flush=True)
             ok = False
     if ok:
-        state.update(conn=conn, proxy=proxy, done=True)
+        state.update(conn=conn, proxy=proxy, done=True, restarts=0)
         print('tb-als-claim: light+accelerometer claimed (attempt %d)'
               % state['attempts'], flush=True)
-        return True
+        return True, props
     print('tb-als-claim: sensors not ready (light=%s accel=%s)'
           % (props.get('HasAmbientLight'), props.get('HasAccelerometer')),
           flush=True)
@@ -111,38 +145,52 @@ def claim_round():
         conn.close_sync(None)
     except Exception:
         pass
-    return False
+    return False, props
 
 
 def tick():
+    state['timer_id'] = 0
     if state['done']:
-        return GLib.SOURCE_CONTINUE
+        return GLib.SOURCE_REMOVE
 
     state['attempts'] += 1
+    props = {}
     try:
-        if claim_round():
+        ok, props = claim_round()
+        if ok:
             return GLib.SOURCE_REMOVE
     except Exception as error:
         print('tb-als-claim: claim failed: %s' % error, flush=True)
 
-    if state['attempts'] >= MAX_ATTEMPTS:
-        print('tb-als-claim: giving up after %d attempts' % state['attempts'],
-              flush=True)
+    # 竞态恢复：iio-sensor-proxy 启动过早导致漏检光感/加速度计，
+    # 连续两次检测到缺传感器即触发重启，由 on_vanished/on_appeared 接力重认领。
+    missing_sensor = (not props.get('HasAmbientLight')) or (not props.get('HasAccelerometer'))
+    if missing_sensor and state['attempts'] >= RESTART_AFTER_ATTEMPTS and state['restarts'] < MAX_RESTARTS:
+        restart_sensor_proxy()
+        # 正常情况下几百毫秒内会触发 on_vanished/on_appeared；留一个兜底定时防漏。
+        schedule_tick(RETRY_S * 2)
         return GLib.SOURCE_REMOVE
 
-    GLib.timeout_add_seconds(RETRY_S, tick)
+    if state['attempts'] >= MAX_ATTEMPTS:
+        print('tb-als-claim: giving up after %d attempts (restarts=%d)'
+              % (state['attempts'], state['restarts']), flush=True)
+        return GLib.SOURCE_REMOVE
+
+    schedule_tick(RETRY_S)
     return GLib.SOURCE_REMOVE
 
 
 def on_appeared(connection, name, owner):
     print('tb-als-claim: %s appeared (%s)' % (name, owner), flush=True)
+    cancel_timer()
     drop_claim()
     state['attempts'] = 0
-    GLib.timeout_add_seconds(FIRST_DELAY_S, tick)
+    schedule_tick(FIRST_DELAY_S)
 
 
 def on_vanished(connection, name):
     print('tb-als-claim: %s vanished' % name, flush=True)
+    cancel_timer()
     drop_claim()
 
 

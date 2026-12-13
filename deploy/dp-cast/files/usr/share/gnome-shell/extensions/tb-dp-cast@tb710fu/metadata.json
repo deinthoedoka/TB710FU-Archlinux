@@ -1,0 +1,8 @@
+{
+  "uuid": "tb-dp-cast@tb710fu",
+  "name": "TB710FU 投屏模式",
+  "description": "在快捷设置面板一键切换外接显示器投屏模式（镜像投屏 / 触控板模式 / 扩展屏幕 / 关闭投屏）。",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "version": 1
+}

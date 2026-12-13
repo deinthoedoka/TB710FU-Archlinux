@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+
+USER_HOME="/home/alarm"
+SRC_PROFILE="$USER_HOME/.config/tb-als-profile.json"
+DST_DIR="/var/lib/tb-als"
+DST_PROFILE="$DST_DIR/profile.json"
+TMP_PROFILE="$DST_DIR/.profile.json.tmp.$$"
+
+GDM_DCONF_DIR="/etc/dconf/db/gdm.d"
+GDM_AMBIENT_CONF="$GDM_DCONF_DIR/10-tb-als-ambient"
+GDM_SHELL_CONF="$GDM_DCONF_DIR/20-tb-als-shell"
+TMP_AMBIENT="$GDM_DCONF_DIR/.10-tb-als-ambient.tmp.$$"
+TMP_SHELL="$GDM_DCONF_DIR/.20-tb-als-shell.tmp.$$"
+GDM_DCONF_DB="/etc/dconf/db/gdm"
+
+cleanup() {
+    rm -f "$TMP_PROFILE" "$TMP_AMBIENT" "$TMP_SHELL"
+}
+trap cleanup EXIT
+
+# 1. Sync learning profile to world-readable path for GDM dynamic user
+mkdir -p -m 0755 "$DST_DIR"
+if [ -f "$SRC_PROFILE" ] && [ -s "$SRC_PROFILE" ]; then
+    # Basic sanity check so a partial write is ignored
+    if grep -q '"version"' "$SRC_PROFILE" && grep -q '"offsets"' "$SRC_PROFILE"; then
+        if ! [ -f "$DST_PROFILE" ] || ! cmp -s "$SRC_PROFILE" "$DST_PROFILE"; then
+            install -m 0644 -o root -g root "$SRC_PROFILE" "$TMP_PROFILE"
+            mv -f "$TMP_PROFILE" "$DST_PROFILE"
+        fi
+    fi
+elif [ ! -e "$SRC_PROFILE" ] && [ -f "$DST_PROFILE" ]; then
+    rm -f "$DST_PROFILE"
+fi
+
+# 2. Sync ambient-enabled toggle from alarm's dconf to GDM dconf
+NEED_DCONF_UPDATE=0
+RAW_VAL="$(HOME="$USER_HOME" DCONF_PROFILE=user dconf read /org/gnome/settings-daemon/plugins/power/ambient-enabled 2>/dev/null || true)"
+case "$RAW_VAL" in
+    false) AMBIENT_VAL="false" ;;
+    *)     AMBIENT_VAL="true" ;;
+esac
+
+mkdir -p -m 0755 "$GDM_DCONF_DIR"
+cat > "$TMP_AMBIENT" <<EOF
+# Auto-synced from alarm user settings by tb-sync-als
+[org/gnome/settings-daemon/plugins/power]
+ambient-enabled=$AMBIENT_VAL
+EOF
+chmod 0644 "$TMP_AMBIENT"
+
+if ! [ -f "$GDM_AMBIENT_CONF" ] || ! cmp -s "$TMP_AMBIENT" "$GDM_AMBIENT_CONF"; then
+    mv -f "$TMP_AMBIENT" "$GDM_AMBIENT_CONF"
+    NEED_DCONF_UPDATE=1
+else
+    rm -f "$TMP_AMBIENT"
+fi
+
+# 3. 二道保险：在 system 层钉死 disable-user-extensions=false。
+#    GNOME Shell 崩溃保护会往 GDM 的 user-db（/var/lib/gdm/seat0/config/dconf/user）
+#    写 true，那份 user-db 优先级高于 system-db:gdm，会把扩展开关整体盖掉。
+#    这里只能压低优先级一侧的默认值；真正的 user-db 残留仍需 tb-als-check-gdm 处理。
+cat > "$TMP_SHELL" <<'EOF'
+# Auto-synced by tb-sync-als: keep GDM extensions enabled
+[org/gnome/shell]
+disable-user-extensions=false
+EOF
+chmod 0644 "$TMP_SHELL"
+
+if ! [ -f "$GDM_SHELL_CONF" ] || ! cmp -s "$TMP_SHELL" "$GDM_SHELL_CONF"; then
+    mv -f "$TMP_SHELL" "$GDM_SHELL_CONF"
+    NEED_DCONF_UPDATE=1
+else
+    rm -f "$TMP_SHELL"
+fi
+
+if [ "$NEED_DCONF_UPDATE" = "1" ] || [ ! -f "$GDM_DCONF_DB" ]; then
+    dconf update
+fi
+
+trap - EXIT

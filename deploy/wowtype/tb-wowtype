@@ -1,0 +1,86 @@
+#!/bin/bash
+# tb-wowtype —— 在「并存模式」下启动 fcitx5 + WowType
+#
+# 为什么需要这个脚本：
+#   fcitx5 的 ibusfrontend 模块会抢占 D-Bus 上的 org.freedesktop.IBus，
+#   把 GNOME 正在用的 ibus-daemon 挤掉，导致系统输入法（触屏 OSK）失效。
+#   WowType 本身不需要 ibusfrontend，所以启动时禁掉它。
+#
+# 用法：
+#   tb-wowtype start     启动（并存，ibus 不受影响）
+#   tb-wowtype stop      停止
+#   tb-wowtype status    看状态
+#   tb-wowtype log       看日志
+#
+# 想验证 WowType：start 之后，在终端里 export 下面三个变量再开程序：
+#   GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx
+# 或者接 pogo 键盘（pogo 键盘驱动起来后是所有程序共用，无需 export）。
+
+set -u
+
+UID_NUM=$(id -u)
+RT="/run/user/$UID_NUM"
+export XDG_RUNTIME_DIR="$RT"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
+
+# 会话的 WAYLAND_DISPLAY 来自 systemd user 环境
+WD=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^WAYLAND_DISPLAY=//p')
+[ -n "$WD" ] && export WAYLAND_DISPLAY="$WD"
+
+LOG=/tmp/tb-wowtype.log
+
+# 关键：禁掉 ibusfrontend（必须），xim/fcitx4frontend 也一并禁掉减少冲突面
+DISABLE="ibusfrontend,xim,fcitx4frontend"
+
+pid() { pgrep -f '^/usr/bin/fcitx5' | head -1; }
+
+case "${1:-status}" in
+  start)
+    if [ -n "$(pid)" ]; then
+      echo "fcitx5 已在运行 (pid $(pid))"
+      exit 0
+    fi
+    rm -f "$LOG"
+    setsid nohup /usr/bin/fcitx5 -d --replace --disable "$DISABLE" \
+      > "$LOG" 2>&1 < /dev/null &
+    sleep 3
+    if [ -n "$(pid)" ]; then
+      echo "fcitx5 已启动 (pid $(pid))"
+      echo "已禁用: $DISABLE"
+      # 确认没抢 IBus 名字
+      if busctl --user list 2>/dev/null | grep -q "org.freedesktop.IBus .*fcitx5"; then
+        echo "⚠️  警告：fcitx5 仍占用了 org.freedesktop.IBus，ibus 会失效！" >&2
+        exit 1
+      fi
+      echo "✓ ibus 的名字未被抢占"
+    else
+      echo "启动失败，看 $LOG" >&2
+      tail -20 "$LOG" >&2
+      exit 1
+    fi
+    ;;
+  stop)
+    if [ -n "$(pid)" ]; then
+      kill -TERM "$(pid)" && echo "fcitx5 已停止"
+    else
+      echo "fcitx5 没在运行"
+    fi
+    ;;
+  status)
+    p=$(pid)
+    if [ -n "$p" ]; then
+      echo "fcitx5 运行中 (pid $p)"
+      echo "当前输入法: $(busctl --user call org.fcitx.Fcitx5 /controller \
+        org.fcitx.Fcitx.Controller1 CurrentInputMethod 2>/dev/null)"
+    else
+      echo "fcitx5 未运行（ibus 是当前输入法）"
+    fi
+    echo "ibus daemon: $(pgrep -c -x ibus-daemon 2>/dev/null || echo 0) 个"
+    ;;
+  log)
+    tail -n "${2:-40}" "$LOG" 2>/dev/null || echo "没有日志"
+    ;;
+  *)
+    sed -n '2,20p' "$0"
+    ;;
+esac

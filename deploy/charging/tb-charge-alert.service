@@ -1,0 +1,17 @@
+[Unit]
+Description=TB710FU charging guard (notify when cable attached at boot yields no charge contract)
+After=systemd-user-sessions.service
+# Needs a seated graphical session to deliver notifications; start late enough
+# that GNOME is up, and the script itself waits a boot grace period.
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-charge-alert
+Restart=on-failure
+RestartSec=10
+# Root: reads sysfs only; no PMIC writes.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

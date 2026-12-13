@@ -1,0 +1,27 @@
+#!/bin/sh
+# Re-apply at boot the Bluetooth power state saved by tb-bt-state-save.
+#
+# bluez runs with AutoEnable=false on this device (bluetoothd no longer
+# powers every adapter up unconditionally), so the adapter boots unpowered
+# and this script turns it back on when the saved state says so. "off" and
+# a missing state file (first boot after install) both mean "stay off".
+#
+# The QCA firmware load can take a while before hci0 shows up on D-Bus,
+# hence the retry loop.
+
+state_file=/var/lib/tb-bt-state/power
+[ -f "$state_file" ] || { echo "tb-bt-state: no saved state; leaving Bluetooth off"; exit 0; }
+read -r state < "$state_file"
+[ "$state" = on ] || { echo "tb-bt-state: saved state is '$state'; leaving Bluetooth off"; exit 0; }
+
+i=0
+while [ "$i" -lt 20 ]; do
+    if busctl set-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered b true 2>/dev/null; then
+        echo "tb-bt-state: Bluetooth restored to on"
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+echo "tb-bt-state: adapter never appeared on D-Bus; Bluetooth left off" >&2
+exit 0

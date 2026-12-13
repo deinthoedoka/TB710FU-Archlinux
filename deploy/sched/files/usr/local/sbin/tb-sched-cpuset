@@ -1,0 +1,49 @@
+#!/bin/sh
+# TB710FU: background.slice 的 cpuset（只做这一件事）
+#
+# 后台任务（文件索引、日历同步、后台下载）永远不上超大核 cpu7，
+# 把超大核留给前台/游戏。这是本包唯一还需要的 cgroup 写入。
+#
+# 历史：2026-11-18 这个脚本还负责给 session.slice/app.slice 写
+# cpu.uclamp.min（20%/10%）。2026-11-19 实测证明那是空转——
+# 内核 cpu_util_update_eff() 会用所有祖先的 effective 值给子 cgroup 封顶，
+# 而 systemd 建的祖先全是 0.00，所以叶子上的 20% 永远被削成 0；
+# 而且用 sched_setattr 直接设 per-task uclamp 的 A/B 也没测出收益。
+# 于是删除，别再重新加回来（详见 README "为什么不再设 uclamp"）。
+#
+# 作为 user@.service 的 ExecStartPost（root 上下文）在每次用户管理器启动时
+# 运行；也可手动执行：tb-sched-cpuset <uid>
+#
+# Always exits 0: ExecStartPost 失败会把 user@.service 标成 failed，
+# 比少写一个 cpuset 更糟。
+
+uid=$1
+[ -n "$uid" ] || uid=1000
+
+base=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service
+
+log() { logger -t tb-sched-cpuset "$*"; }
+
+i=0
+while [ $i -lt 10 ]; do
+    [ -d "$base/background.slice" ] && break
+    i=$((i + 1))
+    sleep 1
+done
+[ -d "$base/background.slice" ] || { log "FAILED: $base/background.slice missing"; exit 0; }
+
+# +cpuset 需要链上没有内部进程：root cgroup 豁免，其余几层只有子 cgroup。
+for cg in /sys/fs/cgroup /sys/fs/cgroup/user.slice "$base"; do
+    case "$(cat "$cg/cgroup.subtree_control" 2>/dev/null)" in
+        *cpuset*) ;;
+        *) printf '+cpuset\n' > "$cg/cgroup.subtree_control" 2>/dev/null \
+           || log "note: +cpuset on $cg failed (may already be natively managed)" ;;
+    esac
+done
+
+if printf '%s\n' "0,3-6" > "$base/background.slice/cpuset.cpus" 2>/dev/null; then
+    log "$base/background.slice/cpuset.cpus -> 0,3-6"
+else
+    log "FAILED: background.slice/cpuset.cpus write denied"
+fi
+exit 0

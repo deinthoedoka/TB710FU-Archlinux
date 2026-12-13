@@ -1,0 +1,35 @@
+#!/bin/bash
+# TB710FU: charging state recorder (read-only diagnostics, no side effects).
+#  - first 150 s after boot: 1 Hz snapshot of psy state + key PMIC registers
+#  - afterwards: 5 s poll; on "AC online but battery current < -150 mA" for 3 polls
+#    (= the cable-in-at-boot "no charging" bug; battery.status still lies "Charging",
+#    typec power_operation_mode=default, input_current_limit=100 mA) dump state once.
+PS=/sys/class/power_supply
+REG=/sys/kernel/debug/regmap/0-07/registers
+LOG=/var/log/tb-charge-trace.log
+STUCK=/var/log/tb-charge-stuck.log
+rd(){ local v=""; [ -r "$1" ] && read -r v < "$1" 2>/dev/null; echo "$v"; }
+regs(){ [ -r $REG ] && awk -F': ' '$1=="270b"||$1=="2b0a"||$1=="2b08"||$1=="2b09"||$1=="2608"||$1=="2606"{printf "%s=%s ",$1,$2}' $REG; }
+snap(){
+  echo "$(date +%T) bat=$(rd $PS/battery/status) cap=$(rd $PS/battery/capacity) cur=$(rd $PS/battery/current_now) v=$(rd $PS/battery/voltage_now) usb=$(rd $PS/qcom-battmgr-usb/online) icl=$(rd $PS/qcom-battmgr-usb/input_current_limit) ucsi=$(rd $PS/ucsi-source-psy-pmic_glink.ucsi.01/online) typec=$(rd /sys/class/typec/port0/power_operation_mode) $1"
+}
+exec >>"$LOG" 2>&1
+echo "=== boot $(date -Is) kernel $(uname -r) ==="
+up0=$(cut -d. -f1 /proc/uptime)
+while [ "$(cut -d. -f1 /proc/uptime)" -lt $((up0+150)) ]; do snap "$(regs)"; sleep 1; done
+bad=0; dumped=0
+while true; do
+  cur=$(rd $PS/battery/current_now); on=$(rd $PS/qcom-battmgr-usb/online)
+  if [ "$on" = 1 ] && [ -n "$cur" ] && [ "$cur" -lt -150000 ]; then
+    bad=$((bad+1))
+    if [ $bad -ge 3 ] && [ $dumped = 0 ]; then
+      dumped=1
+      { echo "=== STUCK $(date -Is) ==="; snap "$(regs)"
+        for f in $PS/*; do echo "-- $f"; cat $f/uevent 2>/dev/null; done
+        echo "-- regs 2600-2cff"; awk -F': ' '{a=strtonum("0x"$1)} a>=0x2600 && a<=0x2cff{printf "%s:%s ",$1,$2}' $REG; echo
+        echo "-- typec"; grep -r . /sys/class/typec/port0/ 2>/dev/null | head -40
+        echo "-- dmesg tail"; dmesg | grep -v -E "NVT|iommu|TDM" | tail -30; } >> "$STUCK"
+    fi
+  else bad=0; dumped=0; fi
+  sleep 5
+done

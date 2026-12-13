@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU: recover a black screen left by a failed first atomic commit
+Documentation=file:/usr/share/doc/tb710fu-display-heal/README.md
+After=multi-user.target tb-native-display.service
+ConditionPathIsReadWrite=/var/log
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb-display-heal
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

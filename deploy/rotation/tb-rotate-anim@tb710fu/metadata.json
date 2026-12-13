@@ -1,7 +1,8 @@
 {
   "uuid": "tb-rotate-anim@tb710fu",
   "name": "TB710FU Rotation Animation",
-  "description": "Android-like rotation animation for the builtin panel",
+  "description": "Smooth rotation animation for the builtin panel (desktop and lock screen)",
   "shell-version": ["51"],
-  "version": 1
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 2
 }

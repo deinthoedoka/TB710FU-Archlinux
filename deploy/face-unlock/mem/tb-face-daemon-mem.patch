@@ -1,0 +1,175 @@
+--- tb-face-daemon.orig.py	2026-11-25 21:10:15.245123903 +0800
++++ tb-face-daemon.opt.py	2026-11-25 21:27:25.551661445 +0800
+@@ -8,6 +8,7 @@
+ """
+ 
+ import base64
++import ctypes
+ import json
+ import os
+ import select
+@@ -89,6 +90,29 @@
+ ALL_ROTATIONS = (0, 270, 90, 180)
+ 
+ 
++# --- allocator housekeeping (memory footprint, no behaviour change) ---------
++# glibc keeps freed heap pages touched (top_pad/trim_threshold defaults) and,
++# on this kernel, marks new arenas MADV_HUGEPAGE, so a finished camera session
++# leaves its transient frame/inference buffers resident. Releasing them back to
++# the kernel after each session is a pure allocator hint: no cache, model, or
++# data is dropped, and the next allocation simply re-faults pages.
++try:
++    _libc = ctypes.CDLL("libc.so.6", use_errno=True)
++    _malloc_trim = _libc.malloc_trim
++    _malloc_trim.argtypes = [ctypes.c_size_t]
++    _malloc_trim.restype = ctypes.c_int
++except Exception:  # non-glibc / restricted env: no-op
++    _malloc_trim = None
++
++
++def trim_heap() -> None:
++    if _malloc_trim is not None:
++        try:
++            _malloc_trim(0)
++        except Exception:
++            pass
++
++
+ def log(msg: str) -> None:
+     ts = datetime.now().strftime("%H:%M:%S")
+     print(f"[tb-face-daemon {ts}] {msg}", file=sys.stderr, flush=True)
+@@ -101,6 +125,33 @@
+     return cv2.rotate(bgr, code)
+ 
+ 
++class ScratchPool:
++    """Thread-local scratch buffers for the per-frame pixel pipeline.
++
++    The verify/enroll hot path rotated, aligned-cropped and feature-extracted
++    into freshly allocated numpy arrays on every frame, so glibc kept
++    growing/recycling several MB of transient heap per session. Reusing
++    per-thread buffers keeps the peak flat. Buffers are thread-local and only
++    ever written inside the engine lock, so there is no sharing hazard, and
++    every consumer still receives its own copy of the results.
++    """
++
++    def __init__(self) -> None:
++        self._local = threading.local()
++
++    def buf(self, shape, dtype):
++        key = (shape, dtype.__name__ if hasattr(dtype, "__name__") else str(dtype))
++        pool = getattr(self._local, "pool", None)
++        if pool is None:
++            pool = {}
++            self._local.pool = pool
++        b = pool.get(key)
++        if b is None or b.shape != tuple(shape):
++            b = np.zeros(shape, dtype=dtype)
++            pool[key] = b
++        return b
++
++
+ def fit_preview_canvas(
+     vis: np.ndarray, out_w: int = PREVIEW_W, out_h: int = PREVIEW_H
+ ) -> np.ndarray:
+@@ -285,6 +336,7 @@
+         self._lock = threading.Lock()
+         self._detector = None
+         self._recognizer = None
++        self._scratch = ScratchPool()
+ 
+     def _ensure_loaded(self) -> None:
+         if self._detector is None:
+@@ -294,6 +346,25 @@
+         if self._recognizer is None:
+             self._recognizer = cv2.FaceRecognizerSF.create(SFACE_MODEL, "")
+ 
++    def rotate_scratch(self, bgr: np.ndarray, rot_deg: int) -> np.ndarray:
++        """Public entry for the rotation scratch buffer (used by enroll)."""
++        return self._rotate_into(bgr, rot_deg)
++
++    def _rotate_into(self, bgr: np.ndarray, rot_deg: int) -> np.ndarray:
++        """Rotate into a reused thread-local buffer. Only valid when the caller
++        consumes the result before the next call (the engine lock guarantees it)."""
++        code = ROTATION_CODES.get(rot_deg % 360)
++        if code is None:
++            return bgr
++        sh, sw = bgr.shape[:2]
++        dst = (
++            self._scratch.buf((sh, sw, 3), np.uint8)
++            if code == cv2.ROTATE_180
++            else self._scratch.buf((sw, sh, 3), np.uint8)
++        )
++        cv2.rotate(bgr, code, dst)
++        return dst
++
+     def detect_and_extract(self, bgr: np.ndarray):
+         """Return (best_face_row, embedding_128_float_list) or (None, None)."""
+         with self._lock:
+@@ -311,9 +382,11 @@
+             if score < 0.72 or bw < 56:
+                 return best, None
+ 
+-            aligned = self._recognizer.alignCrop(bgr, best)
+-            feat = self._recognizer.feature(aligned)
+-            vec = feat.flatten().astype(np.float32)
++            aligned = self._scratch.buf((112, 112, 3), np.uint8)
++            self._recognizer.alignCrop(bgr, best, aligned)
++            feat = self._scratch.buf((1, 128), np.float32)
++            self._recognizer.feature(aligned, feat)
++            vec = feat.reshape(-1)
+             norm = float(np.linalg.norm(vec))
+             if norm > 1e-6:
+                 vec = vec / norm
+@@ -324,7 +397,7 @@
+         partial_row = None
+         partial_rot = rotations[0] if rotations else 0
+         for rot in rotations:
+-            work = rotate_frame(bgr, rot)
++            work = self._rotate_into(bgr, rot)
+             face_row, emb = self.detect_and_extract(work)
+             if emb is not None:
+                 return face_row, emb, rot
+@@ -451,10 +524,13 @@
+             try:
+                 expected = FRAME_H * FRAME_W * 3
+                 if len(info.data) >= expected:
+-                    arr = np.frombuffer(info.data[:expected], dtype=np.uint8).reshape(
+-                        (FRAME_H, FRAME_W, 3)
+-                    )
+-                    frame = arr.copy()
++                    # np.frombuffer with count reads straight out of the mapped
++                    # Gst buffer instead of first slicing a bytes copy of it;
++                    # the .copy() below is still required because the buffer is
++                    # unmapped right after.
++                    frame = np.frombuffer(
++                        info.data, dtype=np.uint8, count=expected
++                    ).reshape((FRAME_H, FRAME_W, 3)).copy()
+                     with self._frame_lock:
+                         self._latest_bgr = frame
+                         self._frame_seq += 1
+@@ -702,6 +778,7 @@
+             if cam is not None:
+                 cam.stop()
+             self._end_job(cancel_ev)
++            trim_heap()
+ 
+     def _handle_enroll(self, conn: socket.socket, req: dict) -> None:
+         with self._data_lock:
+@@ -750,7 +827,7 @@
+                     enroll_rot = get_preferred_enroll_rotation()
+                     last_orient_t = now
+ 
+-                work_frame = rotate_frame(frame, enroll_rot)
++                work_frame = self.engine.rotate_scratch(frame, enroll_rot)
+                 _wh, ww = work_frame.shape[:2]
+ 
+                 # Mirror preview horizontally for natural selfie UX
+@@ -827,6 +904,7 @@
+         finally:
+             cam.stop()
+             self._end_job(cancel_ev)
++            trim_heap()
+ 
+     def _handle_client(self, conn: socket.socket) -> None:
+         try:

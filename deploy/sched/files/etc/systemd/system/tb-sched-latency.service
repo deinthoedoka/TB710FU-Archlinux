@@ -1,0 +1,12 @@
+[Unit]
+Description=TB710FU: EEVDF 基础时间片调优（交互延迟）
+After=sys-kernel-debug.mount
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/tb-sched-latency
+
+[Install]
+WantedBy=multi-user.target

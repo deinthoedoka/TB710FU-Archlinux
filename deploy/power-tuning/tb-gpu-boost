@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""TB710FU 安卓式输入加速（甜点省电版）：触摸/手写笔/转屏时短暂抬升中核与 GPU 下限。
+
+相对初版的优化：
+- 不再硬钉超大核 cpu7（EM 实测 3.0GHz 单位算力功耗是中核 2.0GHz 的 3.5 倍）；
+- 只把小核/中核抬到能效甜点，保持时间从 1.5s 缩到 0.35s（过首帧让 PELT 接管）；
+- 读取 /run/tb-powerprofiles/effective（并支持 SIGHUP 热重载），在 balanced 与
+  power-saver 下自动使用不同甜点档位；performance 档由 tb-powerprofiles 暂停本服务，
+  彻底避免 min_freq 互相覆盖。
+"""
+import ctypes
+import fcntl
+import glob
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+GPU_NAME = '3d00000.gpu'
+GPU_IDLE_FREQ = 231000000
+GPU_POLL_MS = 20
+
+CPU_DIR = '/sys/devices/system/cpu/cpufreq'
+EFFECTIVE_FILE = '/run/tb-powerprofiles/effective'
+
+RESCAN_SECONDS = 2.0
+
+# 应用启动提频：inotify 监听 systemd --user 的 app.slice 目录，
+# 捕获新建的 *.scope（真正的应用进程 cgroup），排除后台服务 *.slice。
+APP_SLICE_DIR = '/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice'
+IN_CREATE = 0x100
+APP_LAUNCH_DEDUP_SECONDS = 0.5
+# 这些是 GNOME 常驻/后台组件，其 scope 创建不算"用户打开应用"。
+APP_LAUNCH_IGNORE = (
+    'SearchProvider', 'Notifications', 'Screencast', 'CalendarServer',
+    'Systemd', 'DiskUtilityNotify', 'atspi', 'ibus', 'IBus',
+)
+
+EV_KEY = 0x01
+EV_ABS = 0x03
+BTN_TOUCH = 0x14a
+ABS_MT_TRACKING_ID = 0x39
+EVENT = struct.Struct('llHHi')
+EVENT_SIZE = EVENT.size
+
+MODES = {
+    'balanced': {
+        'cpu_targets': {
+            'policy0': 1344000,
+            'policy3': 2188800,
+            'policy5': 2188800,
+            # policy7 不硬钉，交给 EAS 按需拉起
+        },
+        'cpu_wake_targets': {
+            'policy0': 1574400,
+            'policy3': 2515200,
+            'policy5': 2515200,
+        },
+        'cpu_hold': 0.55,
+        'cpu_rot_hold': 0.65,
+        'cpu_wake_hold': 2.0,
+        'cpu_launch_hold': 1.5,
+        'gpu_boost': 422000000,
+        'gpu_rot_boost': 500000000,
+        'gpu_wake_boost': 500000000,
+        'gpu_hold_freq': 310000000,
+        'gpu_hold': 0.6,
+        'gpu_decay_after': 1.5,
+    },
+    'power-saver': {
+        'cpu_targets': {
+            'policy0': 1132800,
+            'policy3': 1401600,
+            'policy5': 1401600,
+        },
+        'cpu_wake_targets': {
+            'policy0': 1344000,
+            'policy3': 1920000,
+            'policy5': 1920000,
+        },
+        'cpu_hold': 0.25,
+        'cpu_rot_hold': 0.45,
+        'cpu_wake_hold': 1.2,
+        'cpu_launch_hold': 1.2,
+        'gpu_boost': 366000000,
+        'gpu_rot_boost': 422000000,
+        'gpu_wake_boost': 422000000,
+        'gpu_hold_freq': 310000000,
+        'gpu_hold': 0.4,
+        'gpu_decay_after': 1.0,
+    },
+}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def write_attr(path, value):
+    try:
+        with open(path, 'w') as f:
+            f.write(str(value))
+        return True
+    except OSError as exc:
+        log('写 %s=%s 失败: %s' % (path, value, exc))
+        return False
+
+
+def pick_freq(available, target, below=True):
+    values = [int(x) for x in available.split() if x.isdigit()]
+    if not values:
+        return int(target)
+    pool = [v for v in values if v <= target] if below else [v for v in values if v >= target]
+    if pool:
+        return max(pool) if below else min(pool)
+    return min(values) if below else max(values)
+
+
+def load_mode():
+    name = read_text(EFFECTIVE_FILE)
+    if name in MODES:
+        return name, MODES[name]
+    return 'balanced', MODES['balanced']
+
+
+def gpu_dir(timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for d in glob.glob('/sys/class/devfreq/*'):
+            if read_text(os.path.join(d, 'name')) == GPU_NAME:
+                return d
+        time.sleep(1)
+    raise RuntimeError('找不到 %s 的 devfreq 节点' % GPU_NAME)
+
+
+def find_touch_devices():
+    """按名字找触摸屏和手写笔，返回事件设备路径。"""
+    found = []
+    for ev in sorted(glob.glob('/dev/input/event*')):
+        name_path = '/sys/class/input/%s/device/name' % os.path.basename(ev)
+        name = read_text(name_path)
+        if not name:
+            continue
+        low = name.lower()
+        if 'denial-test' in low:
+            continue
+        if 'touch' in low or 'pen' in low or 'stylus' in low:
+            found.append((ev, name))
+    return found
+
+
+class GpuBooster:
+    def __init__(self, gdir, cfg):
+        self.dir = gdir
+        self.min_path = os.path.join(gdir, 'min_freq')
+        self.max_path = os.path.join(gdir, 'max_freq')
+        self.poll_path = os.path.join(gdir, 'polling_interval')
+        self.avail_path = os.path.join(gdir, 'available_frequencies')
+        self.cfg = cfg
+        self.level = GPU_IDLE_FREQ
+        self.active = False
+
+    def set_cfg(self, cfg):
+        self.cfg = cfg
+
+    def init(self):
+        write_attr(self.poll_path, GPU_POLL_MS)
+        write_attr(self.min_path, GPU_IDLE_FREQ)
+        self.level = GPU_IDLE_FREQ
+
+    def _clamp(self, freq):
+        cur_max = read_int(self.max_path)
+        if cur_max and freq > cur_max:
+            freq = cur_max
+        avail = read_text(self.avail_path)
+        if avail:
+            freq = pick_freq(avail, freq, below=True)
+        return max(GPU_IDLE_FREQ, freq)
+
+    def set_level(self, freq, why):
+        freq = self._clamp(freq)
+        if freq == self.level:
+            return
+        if write_attr(self.min_path, freq):
+            self.level = freq
+            log('GPU 最低频率 -> %d MHz（%s）' % (freq // 1000000, why))
+
+    def touch(self, why='触摸中', is_rotation=False, freq_override=None):
+        self.active = True
+        if freq_override is not None:
+            target = freq_override
+        else:
+            target = self.cfg['gpu_rot_boost'] if is_rotation else self.cfg['gpu_boost']
+        # 不把正在高档预热的 GPU 往下压
+        if target < self.level:
+            return
+        self.set_level(target, why)
+
+    def apply_decay(self, now, hold_until, decay_until):
+        if not self.active:
+            return
+        if now >= decay_until:
+            self.set_level(GPU_IDLE_FREQ, '空闲回落')
+            self.active = False
+        elif now >= hold_until:
+            self.set_level(self.cfg['gpu_hold_freq'], '松手保持')
+
+    def restore(self):
+        self.set_level(GPU_IDLE_FREQ, '退出回滚')
+        self.active = False
+
+
+class CpuBooster:
+    """触摸时把小/中核 scaling_min_freq 抬到能效甜点，不钉超大核。"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.policies = []
+        self.active = False
+        self._scan()
+
+    def set_cfg(self, cfg):
+        self.cfg = cfg
+
+    def _scan(self):
+        found = []
+        for d in sorted(glob.glob(os.path.join(CPU_DIR, 'policy*'))):
+            if read_int(os.path.join(d, 'scaling_max_freq')):
+                found.append({
+                    'name': os.path.basename(d),
+                    'dir': d,
+                    'avail': read_text(os.path.join(d, 'scaling_available_frequencies')),
+                    'saved': None,
+                    'boosted': None,
+                })
+        self.policies = found
+
+    def boost(self, why='触摸加速', targets=None):
+        if not self.policies:
+            self._scan()
+        targets = targets if targets is not None else self.cfg['cpu_targets']
+        changed = []
+        for p in self.policies:
+            target = targets.get(p['name'])
+            if not target:
+                continue
+            mx = read_int(os.path.join(p['dir'], 'scaling_max_freq'))
+            if not mx:
+                continue
+            cur = read_int(os.path.join(p['dir'], 'scaling_min_freq'))
+            if cur is None:
+                continue
+            eff = min(target, mx)
+            if p['avail']:
+                eff = pick_freq(p['avail'], eff, below=True)
+            if eff <= cur:
+                continue
+            if p['saved'] is None:
+                p['saved'] = cur
+            p['boosted'] = eff
+            if write_attr(os.path.join(p['dir'], 'scaling_min_freq'), eff):
+                changed.append('%s=%dM' % (p['name'], eff // 1000))
+        self.active = True
+        if changed:
+            log('CPU 甜点抬频 %s（%s）' % (' '.join(changed), why))
+
+    def restore(self):
+        for p in self.policies:
+            if p['saved'] is None:
+                continue
+            cur = read_int(os.path.join(p['dir'], 'scaling_min_freq'))
+            if cur is None or cur == p.get('boosted'):
+                write_attr(os.path.join(p['dir'], 'scaling_min_freq'), p['saved'])
+            p['saved'] = None
+            p['boosted'] = None
+        if self.active:
+            self.active = False
+
+
+class TouchWatcher:
+    """持有触摸设备 fd，热插拔时增删，绝不保留失效句柄。"""
+
+    def __init__(self):
+        self.fds = {}
+        self.next_scan = 0.0
+
+    def scan(self):
+        now = time.monotonic()
+        if now < self.next_scan:
+            return
+        self.next_scan = now + RESCAN_SECONDS
+        open_paths = {path for path, _ in self.fds.values()}
+        for path, name in find_touch_devices():
+            if path in open_paths:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError as exc:
+                log('打开 %s 失败: %s' % (path, exc))
+                continue
+            self.fds[fd] = (path, name)
+            log('监听触摸：%s（%s）' % (name, path))
+
+    def drop(self, fd):
+        path, name = self.fds.pop(fd, (None, None))
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if name:
+            log('触摸设备已移除：%s（%s）' % (name, path))
+
+    def paths(self):
+        return list(self.fds)
+
+
+class OrientationWatcher:
+    """被动监听 system bus 上 iio-sensor-proxy 的方向变化信号。"""
+
+    MATCH_RULE = (
+        "type='signal',"
+        "interface='org.freedesktop.DBus.Properties',"
+        "path='/net/hadess/SensorProxy',"
+        "member='PropertiesChanged'"
+    )
+    RETRY_SECONDS = 5.0
+
+    def __init__(self):
+        self.proc = None
+        self._fd = None
+        self._buf = b''
+        self.next_retry = 0.0
+
+    def ensure(self):
+        if self.proc is not None:
+            return
+        now = time.monotonic()
+        if now < self.next_retry:
+            return
+        self.next_retry = now + self.RETRY_SECONDS
+        try:
+            proc = subprocess.Popen(
+                ['dbus-monitor', '--system', self.MATCH_RULE],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            fd = proc.stdout.fileno()
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            self.proc = proc
+            self._fd = fd
+            self._buf = b''
+            log('监听转屏信号：net.hadess.SensorProxy（被动模式）')
+        except OSError as exc:
+            log('启动转屏监听失败: %s' % exc)
+            self.close()
+
+    def fd(self):
+        return self._fd
+
+    def poll_rotation(self):
+        if self._fd is None:
+            return False
+        chunks = []
+        while True:
+            try:
+                data = os.read(self._fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                return False
+            if not data:
+                log('转屏监听管道已断开，稍后重试')
+                self.close()
+                return False
+            chunks.append(data)
+        if not chunks:
+            return False
+        self._buf += b''.join(chunks)
+        lines = self._buf.split(b'\n')
+        self._buf = lines[-1]
+        if len(self._buf) > 4096:
+            self._buf = b''
+        for line in lines[:-1]:
+            if b'AccelerometerOrientation' in line:
+                return True
+        return False
+
+    def close(self):
+        proc = self.proc
+        self.proc = None
+        self._fd = None
+        self._buf = b''
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+
+
+class WakeUnlockWatcher:
+    """被动监听 system bus 上 logind 的唤醒与解锁信号，触发短暂预热抬频。"""
+
+    RETRY_SECONDS = 5.0
+    DEDUP_SECONDS = 0.3
+
+    def __init__(self):
+        self.proc = None
+        self._fd = None
+        self._buf = b''
+        self.next_retry = 0.0
+        self.last_fire = 0.0
+
+    def ensure(self):
+        if self.proc is not None:
+            return
+        now = time.monotonic()
+        if now < self.next_retry:
+            return
+        self.next_retry = now + self.RETRY_SECONDS
+        try:
+            proc = subprocess.Popen(
+                ['gdbus', 'monitor', '--system', '--dest', 'org.freedesktop.login1'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            fd = proc.stdout.fileno()
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            self.proc = proc
+            self._fd = fd
+            self._buf = b''
+            log('监听唤醒/解锁信号：org.freedesktop.login1（被动模式）')
+        except OSError as exc:
+            log('启动唤醒/解锁监听失败: %s' % exc)
+            self.close()
+
+    def fd(self):
+        return self._fd
+
+    def poll_wake_unlock(self):
+        if self._fd is None:
+            return None
+        chunks = []
+        while True:
+            try:
+                data = os.read(self._fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                return None
+            if not data:
+                log('唤醒/解锁监听管道已断开，稍后重试')
+                self.close()
+                return None
+            chunks.append(data)
+        if not chunks:
+            return None
+        self._buf += b''.join(chunks)
+        lines = self._buf.split(b'\n')
+        self._buf = lines[-1]
+        if len(self._buf) > 8192:
+            self._buf = b''
+        reason = None
+        for line in lines[:-1]:
+            if b'PrepareForSleep (false,)' in line:
+                reason = '唤醒预热'
+            elif b"'LockedHint': <false>" in line or b'Session.Unlock ()' in line:
+                reason = '解锁预热'
+        if reason is not None:
+            now = time.monotonic()
+            if now - self.last_fire < self.DEDUP_SECONDS:
+                return None
+            self.last_fire = now
+        return reason
+
+    def close(self):
+        proc = self.proc
+        self.proc = None
+        self._fd = None
+        self._buf = b''
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+
+
+class AppLaunchWatcher:
+    """用 inotify 监听 app.slice 下新建的 *.scope，识别用户打开应用。
+
+    只认 .scope（应用进程），跳过 .slice（D-Bus 激活的后台服务）与
+    APP_LAUNCH_IGNORE 中的常驻组件；带去重避免一个应用多个 scope 重复触发。
+    """
+
+    RETRY_SECONDS = 5.0
+    INOTIFY_EVENT = struct.Struct('iIII')
+    INOTIFY_EVENT_SIZE = INOTIFY_EVENT.size
+
+    def __init__(self):
+        self._fd = None
+        self._wd = None
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self.next_retry = 0.0
+        self.last_fire = 0.0
+        self._buf = b''
+
+    def ensure(self):
+        if self._fd is not None:
+            return
+        now = time.monotonic()
+        if now < self.next_retry:
+            return
+        self.next_retry = now + self.RETRY_SECONDS
+        libc = self._libc
+        try:
+            fd = libc.inotify_init()
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), 'inotify_init 失败')
+            wd = libc.inotify_add_watch(fd, APP_SLICE_DIR.encode(), IN_CREATE)
+            if wd < 0:
+                raise OSError(ctypes.get_errno(), 'inotify_add_watch 失败')
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            self._fd, self._wd = fd, wd
+            self._buf = b''
+            log('监听应用启动：app.slice 下新建 *.scope')
+        except OSError as exc:
+            log('启动应用启动监听失败: %s' % exc)
+            self.close()
+
+    def fd(self):
+        return self._fd
+
+    def poll_launch(self):
+        if self._fd is None:
+            return None
+        chunks = []
+        while True:
+            try:
+                data = os.read(self._fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                return None
+            if not data:
+                self.close()
+                return None
+            chunks.append(data)
+        if not chunks:
+            return None
+        buf = self._buf + b''.join(chunks)
+        off = 0
+        fired = False
+        while off + self.INOTIFY_EVENT_SIZE <= len(buf):
+            _wd, _mask, _cookie, nlen = self.INOTIFY_EVENT.unpack_from(buf, off)
+            off += self.INOTIFY_EVENT_SIZE
+            name = buf[off:off + nlen].split(b'\0', 1)[0].decode('utf-8', 'replace')
+            off += nlen
+            if not name.endswith('.scope'):
+                continue
+            if any(token in name for token in APP_LAUNCH_IGNORE):
+                continue
+            fired = True
+        self._buf = buf[off:]
+        if not fired:
+            return None
+        now = time.monotonic()
+        if now - self.last_fire < APP_LAUNCH_DEDUP_SECONDS:
+            return None
+        self.last_fire = now
+        return '应用启动'
+
+    def close(self):
+        fd = self._fd
+        self._fd = None
+        self._wd = None
+        self._buf = b''
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def scan_events(data):
+    for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+        _, _, etype, code, _ = EVENT.unpack_from(data, off)
+        if etype == EV_KEY and code == BTN_TOUCH:
+            return True
+        if etype == EV_ABS and code == ABS_MT_TRACKING_ID:
+            return True
+    return False
+
+
+def main():
+    mode_name, cfg = load_mode()
+    gdir = gpu_dir()
+    gpu = GpuBooster(gdir, cfg)
+    gpu.init()
+    cpu = CpuBooster(cfg)
+    orient = OrientationWatcher()
+    wake_unlock = WakeUnlockWatcher()
+    app_launch = AppLaunchWatcher()
+
+    reload_flag = [False]
+
+    def on_hup(_signum, _frame):
+        reload_flag[0] = True
+
+    def on_term(signum, _frame):
+        log('收到信号 %d，回滚频率后退出' % signum)
+        try:
+            orient.close()
+            wake_unlock.close()
+            app_launch.close()
+            cpu.restore()
+            gpu.restore()
+        finally:
+            sys.exit(0)
+
+    signal.signal(signal.SIGHUP, on_hup)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    log('输入加速守护启动（模式=%s）：%s，GPU 采样 %d ms，CPU policy %d 个'
+        % (mode_name, gdir, GPU_POLL_MS, len(cpu.policies)))
+
+    watcher = TouchWatcher()
+    watcher.scan()
+    orient.ensure()
+    wake_unlock.ensure()
+    app_launch.ensure()
+    if not watcher.fds:
+        log('暂时没有触摸设备，继续等待热插拔')
+
+    cpu_until = 0.0
+    gpu_hold_until = 0.0
+    gpu_decay_until = 0.0
+
+    def trigger_boost(cpu_why, gpu_why, is_rotation=False, is_wake=False, is_launch=False):
+        nonlocal cpu_until, gpu_hold_until, gpu_decay_until
+        now = time.monotonic()
+        if is_wake:
+            hold = cfg['cpu_wake_hold']
+            cpu_until = max(cpu_until, now + hold)
+            gpu_hold_until = max(gpu_hold_until, now + hold)
+            gpu_decay_until = max(gpu_decay_until, now + hold + 0.6)
+            cpu.boost(cpu_why, targets=cfg['cpu_wake_targets'])
+            gpu.touch(gpu_why, freq_override=cfg['gpu_wake_boost'])
+        elif is_launch:
+            # 应用启动：复用现有甜点档（cpu_targets / gpu_boost），仅时长用专用值。
+            hold = cfg['cpu_launch_hold']
+            cpu_until = max(cpu_until, now + hold)
+            gpu_hold_until = max(gpu_hold_until, now + cfg['gpu_hold'])
+            gpu_decay_until = max(gpu_decay_until, now + cfg['gpu_decay_after'])
+            cpu.boost(cpu_why)
+            gpu.touch(gpu_why)
+        else:
+            hold = cfg['cpu_rot_hold'] if is_rotation else cfg['cpu_hold']
+            cpu_until = max(cpu_until, now + hold)
+            gpu_hold_until = max(gpu_hold_until, now + cfg['gpu_hold'])
+            gpu_decay_until = max(gpu_decay_until, now + cfg['gpu_decay_after'])
+            cpu.boost(cpu_why)
+            gpu.touch(gpu_why, is_rotation=is_rotation)
+
+    while True:
+        if reload_flag[0]:
+            reload_flag[0] = False
+            new_name, new_cfg = load_mode()
+            if new_name != mode_name:
+                cpu.restore()
+                gpu.restore()
+                cpu_until = 0.0
+                gpu_hold_until = 0.0
+                gpu_decay_until = 0.0
+                mode_name, cfg = new_name, new_cfg
+                cpu.set_cfg(cfg)
+                gpu.set_cfg(cfg)
+                log('热重载加速档位 -> %s' % mode_name)
+
+        now = time.monotonic()
+        watcher.scan()
+        orient.ensure()
+        wake_unlock.ensure()
+        app_launch.ensure()
+        if gpu.active:
+            gpu.apply_decay(now, gpu_hold_until, gpu_decay_until)
+        if cpu.active and now >= cpu_until:
+            cpu.restore()
+
+        wait = RESCAN_SECONDS
+        if gpu.active:
+            next_gpu = gpu_hold_until if now < gpu_hold_until else gpu_decay_until
+            wait = min(wait, max(0.0, next_gpu - now))
+        if cpu.active:
+            wait = min(wait, max(0.0, cpu_until - now))
+
+        fds = watcher.paths()
+        orient_fd = orient.fd()
+        if orient_fd is not None:
+            fds.append(orient_fd)
+        wake_fd = wake_unlock.fd()
+        if wake_fd is not None:
+            fds.append(wake_fd)
+        launch_fd = app_launch.fd()
+        if launch_fd is not None:
+            fds.append(launch_fd)
+
+        readable = []
+        if fds:
+            try:
+                readable, _, _ = select.select(fds, [], [], max(0.0, wait))
+            except (OSError, ValueError):
+                readable = []
+        else:
+            time.sleep(max(0.05, wait))
+
+        for fd in readable:
+            if fd == orient_fd:
+                if orient.poll_rotation():
+                    trigger_boost('转屏加速', '转屏中', is_rotation=True)
+                continue
+            if fd == wake_fd:
+                reason = wake_unlock.poll_wake_unlock()
+                if reason:
+                    trigger_boost(reason, reason, is_wake=True)
+                continue
+            if fd == launch_fd:
+                reason = app_launch.poll_launch()
+                if reason:
+                    trigger_boost(reason, reason, is_launch=True)
+                continue
+            try:
+                data = os.read(fd, EVENT_SIZE * 32)
+            except OSError:
+                watcher.drop(fd)
+                continue
+            if not data:
+                watcher.drop(fd)
+                continue
+            if scan_events(data):
+                trigger_boost('触摸加速', '触摸中', is_rotation=False)
+
+
+if __name__ == '__main__':
+    main()

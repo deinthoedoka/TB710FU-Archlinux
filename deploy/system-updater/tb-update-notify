@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Background update checker & GNOME desktop notification sender.
+
+Triggered periodically by tb-update-check.timer (user session).
+Never installs anything automatically; sends a clickable GNOME notification
+that opens GNOME Settings directly on the TB710FU System Updates subpage.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_PATH = Path("/etc/tb710fu-update/config.json")
+CACHE_DIR = Path.home() / ".cache" / "tb710fu-update"
+LAST_NOTIFIED = CACHE_DIR / "last-notified.txt"
+
+
+def is_auto_check_enabled() -> bool:
+    if not CONFIG_PATH.is_file():
+        return True
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return bool(cfg.get("auto_check_enabled", True))
+    except Exception:
+        return True
+
+
+def open_settings_updater() -> None:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    flag = Path(rt) / "tb-updater-open-subpage"
+    try:
+        flag.write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+    subprocess.Popen(
+        ["/usr/local/bin/gnome-control-center", "system"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def main() -> int:
+    if not is_auto_check_enabled():
+        return 0
+
+    try:
+        r = subprocess.run(
+            ["/usr/local/bin/tb-updater-ctl", "check", "--json", "--quiet"],
+            capture_output=True,
+            text=True,
+            timeout=110,
+        )
+    except Exception:
+        return 0
+
+    if r.returncode != 0 or not r.stdout.strip():
+        # Offline or transient network error — stay quiet in background
+        return 0
+
+    try:
+        st = json.loads(r.stdout)
+    except Exception:
+        return 0
+
+    updates = st.get("state", {}).get("updates", [])
+    if not updates:
+        return 0
+
+    fingerprint = ",".join(f"{u['name']}={u['new_version']}" for u in updates)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if LAST_NOTIFIED.is_file() and LAST_NOTIFIED.read_text(encoding="utf-8").strip() == fingerprint:
+        return 0
+    LAST_NOTIFIED.write_text(fingerprint + "\n", encoding="utf-8")
+
+    names = "、".join(u["name"] for u in updates[:3])
+    if len(updates) > 3:
+        names += f" 等 {len(updates)} 项"
+    has_reboot = any(u.get("reboot_required") for u in updates)
+    body = f"可更新：{names}" + ("（含引导/内核，安装后需重启）" if has_reboot else "")
+
+    # Spawn a detached notify-send listener so the timer oneshot completes cleanly
+    # while still honoring notification action clicks for up to 15 minutes.
+    helper_code = f"""
+import os, subprocess
+from pathlib import Path
+try:
+    r = subprocess.run(
+        [
+            "notify-send",
+            "-a", "TB710FU 系统更新",
+            "-i", "software-update-available-symbolic",
+            "-A", "open=查看更新",
+            "发现 {len(updates)} 个系统更新",
+            {body!r},
+        ],
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    if r.stdout.strip() == "open":
+        rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{{os.getuid()}}"
+        Path(rt, "tb-updater-open-subpage").write_text("1\\n", encoding="utf-8")
+        subprocess.Popen(
+            ["/usr/local/bin/gnome-control-center", "system"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+except Exception:
+    pass
+"""
+    subprocess.Popen(
+        [sys.executable, "-c", helper_code],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

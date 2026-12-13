@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""TB710FU automatic USB-C DisplayPort mirror daemon.
+
+Watches Mutter DisplayConfig for external monitors (e.g. DP-1 capture cards /
+external displays). When in `mirror` mode (default), mirrors the built-in
+panel (DSI-1) onto the external display via Mutter ScreenCast + PipeWire +
+GStreamer gtk4paintablesink (GPU zero-copy), while keeping DSI-1 at its full
+native resolution (3200x2000) and refresh rate (60/90/120/144 Hz).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gst", "1.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+
+from gi.repository import Gdk, Gio, GLib, Gst, Gtk  # noqa: E402
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix as _GLibUnix  # noqa: E402
+    _unix_signal_add = _GLibUnix.signal_add
+except Exception:
+    _unix_signal_add = GLib.unix_signal_add
+
+DISPLAY_CONFIG_BUS = "org.gnome.Mutter.DisplayConfig"
+DISPLAY_CONFIG_PATH = "/org/gnome/Mutter/DisplayConfig"
+SCREENCAST_BUS = "org.gnome.Mutter.ScreenCast"
+SCREENCAST_PATH = "/org/gnome/Mutter/ScreenCast"
+
+CONFIG_PATH = Path.home() / ".config" / "tb-dp-cast.conf"
+
+
+def log(msg: str) -> None:
+    print(f"tb-dp-mirror: {msg}", flush=True)
+
+
+def load_mode() -> str:
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+        mode = str(data.get("mode", "mirror")).strip().lower()
+        if mode in ("mirror", "extend", "pad", "off"):
+            return mode
+    except Exception:
+        pass
+    return "mirror"
+
+
+class MirrorSession:
+    """Manages one Mutter ScreenCast -> GStreamer -> GTK4 fullscreen mirror."""
+
+    def __init__(
+        self,
+        app: Gtk.Application,
+        bus: Gio.DBusConnection,
+        src_connector: str,
+        dst_connector: str,
+        on_ended,
+    ) -> None:
+        self.app = app
+        self.bus = bus
+        self.src_connector = src_connector
+        self.dst_connector = dst_connector
+        self.on_ended = on_ended
+
+        self.session_path: str | None = None
+        self.stream_path: str | None = None
+        self.stream_sig_id: int = 0
+        self.closed_sig_id: int = 0
+        self.pipeline: Gst.Pipeline | None = None
+        self.bus_watch_id: int = 0
+        self.window: Gtk.Window | None = None
+        self.monitor_retry_id: int = 0
+        self.stopped = False
+
+    def start(self) -> bool:
+        try:
+            res = self.bus.call_sync(
+                SCREENCAST_BUS,
+                SCREENCAST_PATH,
+                SCREENCAST_BUS,
+                "CreateSession",
+                GLib.Variant("(a{sv})", ({},)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.session_path = res.unpack()[0]
+        except Exception as exc:
+            log(f"ScreenCast CreateSession failed: {exc}")
+            return False
+
+        self.closed_sig_id = self.bus.signal_subscribe(
+            SCREENCAST_BUS,
+            f"{SCREENCAST_BUS}.Session",
+            "Closed",
+            self.session_path,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_session_closed,
+            None,
+        )
+
+        try:
+            # cursor-mode: 1 = EMBEDDED (renders cursor into the stream)
+            res = self.bus.call_sync(
+                SCREENCAST_BUS,
+                self.session_path,
+                f"{SCREENCAST_BUS}.Session",
+                "RecordMonitor",
+                GLib.Variant(
+                    "(sa{sv})",
+                    (self.src_connector, {"cursor-mode": GLib.Variant("u", 1)}),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.stream_path = res.unpack()[0]
+        except Exception as exc:
+            log(f"RecordMonitor({self.src_connector}) failed: {exc}")
+            self.stop()
+            return False
+
+        self.stream_sig_id = self.bus.signal_subscribe(
+            SCREENCAST_BUS,
+            f"{SCREENCAST_BUS}.Stream",
+            "PipeWireStreamAdded",
+            self.stream_path,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_pipewire_stream_added,
+            None,
+        )
+
+        try:
+            self.bus.call_sync(
+                SCREENCAST_BUS,
+                self.session_path,
+                f"{SCREENCAST_BUS}.Session",
+                "Start",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except Exception as exc:
+            log(f"ScreenCast Session.Start failed: {exc}")
+            self.stop()
+            return False
+
+        log(
+            f"ScreenCast started: {self.src_connector} -> {self.dst_connector} "
+            f"(session={self.session_path})"
+        )
+        return True
+
+    def _on_session_closed(self, *_args) -> None:
+        if self.stopped:
+            return
+        log(f"ScreenCast session closed by compositor ({self.dst_connector})")
+        self.stop()
+        self.on_ended()
+
+    def _on_pipewire_stream_added(self, _conn, _sender, _path, _iface, _sig, params, _ud) -> None:
+        if self.stopped:
+            return
+        node_id = params.unpack()[0]
+        log(f"PipeWire stream ready: node_id={node_id} -> {self.dst_connector}")
+        GLib.idle_add(self._setup_pipeline_and_window, node_id)
+
+    def _find_gdk_monitor(self) -> Gdk.Monitor | None:
+        display = Gdk.Display.get_default()
+        if not display:
+            return None
+        monitors = display.get_monitors()
+        for i in range(monitors.get_n_items()):
+            mon = monitors.get_item(i)
+            if mon and mon.get_connector() == self.dst_connector:
+                return mon
+        return None
+
+    def _setup_pipeline_and_window(self, node_id: int) -> bool:
+        if self.stopped:
+            return False
+
+        pipe_desc = (
+            f"pipewiresrc path={node_id} do-timestamp=true keepalive-time=1000 "
+            f"always-copy=false ! queue max-size-buffers=2 leaky=downstream ! "
+            f"gtk4paintablesink name=sink"
+        )
+        try:
+            pipeline = Gst.parse_launch(pipe_desc)
+        except Exception as exc:
+            log(f"GStreamer parse_launch failed: {exc}")
+            self.stop()
+            self.on_ended()
+            return False
+
+        sink = pipeline.get_by_name("sink")
+        if not sink:
+            log("gtk4paintablesink missing from pipeline")
+            self.stop()
+            self.on_ended()
+            return False
+
+        paintable = sink.get_property("paintable")
+        self.pipeline = pipeline
+
+        gst_bus = pipeline.get_bus()
+        gst_bus.add_signal_watch()
+        self.bus_watch_id = gst_bus.connect("message", self._on_gst_message)
+
+        win = Gtk.Window(application=self.app)
+        win.set_title(f"TB710FU Mirror ({self.dst_connector})")
+        win.set_decorated(False)
+        win.set_focusable(False)
+        win.add_css_class("tb-dp-mirror-win")
+
+        cursor = Gdk.Cursor.new_from_name("none", None)
+        if cursor:
+            win.set_cursor(cursor)
+
+        pic = Gtk.Picture.new_for_paintable(paintable)
+        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        pic.set_can_shrink(True)
+        pic.set_hexpand(True)
+        pic.set_vexpand(True)
+        win.set_child(pic)
+
+        win.connect("close-request", self._on_window_close_request)
+        self.window = win
+
+        self._place_window_on_monitor(attempt=0)
+        pipeline.set_state(Gst.State.PLAYING)
+        return False
+
+    def _place_window_on_monitor(self, attempt: int) -> bool:
+        self.monitor_retry_id = 0
+        if self.stopped or not self.window:
+            return False
+        gdk_mon = self._find_gdk_monitor()
+        if gdk_mon is None:
+            if attempt < 15:
+                self.monitor_retry_id = GLib.timeout_add(
+                    200, self._place_window_on_monitor, attempt + 1
+                )
+                return False
+            log(f"GDK monitor {self.dst_connector} not found after retries; aborting")
+            self.stop()
+            self.on_ended()
+            return False
+
+        self.window.fullscreen_on_monitor(gdk_mon)
+        self.window.present()
+        log(
+            f"mirror window fullscreen on {self.dst_connector} "
+            f"({gdk_mon.get_geometry().width}x{gdk_mon.get_geometry().height})"
+        )
+        return False
+
+    def _on_window_close_request(self, _win) -> bool:
+        log("mirror window closed by user")
+        self.stop()
+        return True
+
+    def _on_gst_message(self, _bus, msg) -> None:
+        if self.stopped:
+            return
+        if msg.type == Gst.MessageType.ERROR:
+            err, debug = msg.parse_error()
+            log(f"GStreamer error: {err} ({debug})")
+            self.stop()
+            self.on_ended()
+        elif msg.type == Gst.MessageType.EOS:
+            log("GStreamer EOS")
+            self.stop()
+            self.on_ended()
+
+    def stop(self) -> None:
+        if self.stopped:
+            return
+        self.stopped = True
+
+        if self.monitor_retry_id:
+            GLib.source_remove(self.monitor_retry_id)
+            self.monitor_retry_id = 0
+
+        if self.stream_sig_id:
+            self.bus.signal_unsubscribe(self.stream_sig_id)
+            self.stream_sig_id = 0
+        if self.closed_sig_id:
+            self.bus.signal_unsubscribe(self.closed_sig_id)
+            self.closed_sig_id = 0
+
+        if self.pipeline:
+            try:
+                gst_bus = self.pipeline.get_bus()
+                if gst_bus and self.bus_watch_id:
+                    gst_bus.disconnect(self.bus_watch_id)
+                    gst_bus.remove_signal_watch()
+                self.pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self.pipeline = None
+            self.bus_watch_id = 0
+
+        if self.window:
+            try:
+                self.window.destroy()
+            except Exception:
+                pass
+            self.window = None
+
+        if self.session_path:
+            try:
+                self.bus.call_sync(
+                    SCREENCAST_BUS,
+                    self.session_path,
+                    f"{SCREENCAST_BUS}.Session",
+                    "Stop",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                pass
+            self.session_path = None
+            self.stream_path = None
+
+
+class DpMirrorDaemon(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="org.tb710fu.DpMirror",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.bus: Gio.DBusConnection | None = None
+        self.sys_bus: Gio.DBusConnection | None = None
+        self.mon_sig_id: int = 0
+        self.sleep_sig_id: int = 0
+        self.sleeping: bool = False
+        self.debounce_id: int = 0
+        self.reconnect_id: int = 0
+        self.active_mirrors: dict[str, MirrorSession] = {}
+        self.promoted_external_primary: bool = False
+
+    def do_activate(self) -> None:
+        # Keep headless daemon alive without a visible window when no DP is attached
+        self.hold()
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string("window.tb-dp-mirror-win { background-color: #000000; }")
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.mon_sig_id = self.bus.signal_subscribe(
+            DISPLAY_CONFIG_BUS,
+            DISPLAY_CONFIG_BUS,
+            "MonitorsChanged",
+            DISPLAY_CONFIG_PATH,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_monitors_changed,
+            None,
+        )
+
+        try:
+            self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self.sleep_sig_id = self.sys_bus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_prepare_for_sleep,
+                None,
+            )
+        except Exception as exc:
+            log(f"system bus PrepareForSleep subscribe failed: {exc}")
+
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_reload_signal)
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, self._on_reload_signal)
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_quit_signal)
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_quit_signal)
+
+        log(f"started (mode={load_mode()})")
+        self._schedule_reconcile(200)
+
+    def _on_reload_signal(self) -> bool:
+        log(f"reload signal received (mode={load_mode()})")
+        self._schedule_reconcile(50)
+        return True
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _sig, params, _ud) -> None:
+        going_to_sleep = bool(params.unpack()[0])
+        if going_to_sleep:
+            self.sleeping = True
+            if self.reconnect_id:
+                GLib.source_remove(self.reconnect_id)
+                self.reconnect_id = 0
+            if self.active_mirrors:
+                log("PrepareForSleep(true): pausing mirrors")
+                self._stop_all_mirrors()
+        else:
+            self.sleeping = False
+            log("PrepareForSleep(false): scheduling mirror resume")
+            self._schedule_reconcile(800)
+
+    def _on_quit_signal(self) -> bool:
+        log("shutting down")
+        self._stop_all_mirrors()
+        if self.mon_sig_id and self.bus:
+            self.bus.signal_unsubscribe(self.mon_sig_id)
+            self.mon_sig_id = 0
+        if self.sleep_sig_id and self.sys_bus:
+            self.sys_bus.signal_unsubscribe(self.sleep_sig_id)
+            self.sleep_sig_id = 0
+        self.release()
+        self.quit()
+        return False
+
+    def _on_monitors_changed(self, *_args) -> None:
+        self._schedule_reconcile(350)
+
+    def _schedule_reconcile(self, delay_ms: int) -> None:
+        if self.debounce_id:
+            GLib.source_remove(self.debounce_id)
+        self.debounce_id = GLib.timeout_add(delay_ms, self._reconcile)
+
+    def _stop_all_mirrors(self) -> None:
+        for conn, sess in list(self.active_mirrors.items()):
+            log(f"stopping mirror for {conn}")
+            sess.stop()
+        self.active_mirrors.clear()
+
+    def _get_display_state_raw(self):
+        if not self.bus:
+            return None
+        try:
+            return self.bus.call_sync(
+                DISPLAY_CONFIG_BUS,
+                DISPLAY_CONFIG_PATH,
+                DISPLAY_CONFIG_BUS,
+                "GetCurrentState",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            ).unpack()
+        except Exception as exc:
+            log(f"GetCurrentState failed: {exc}")
+            return None
+
+    def _apply_monitors_config(self, serial: int, new_lms: list, props: dict, desc: str) -> bool:
+        apply_props = {}
+        if "layout-mode" in props:
+            apply_props["layout-mode"] = GLib.Variant("u", int(props["layout-mode"]))
+        try:
+            self.bus.call_sync(
+                DISPLAY_CONFIG_BUS,
+                DISPLAY_CONFIG_PATH,
+                DISPLAY_CONFIG_BUS,
+                "ApplyMonitorsConfig",
+                GLib.Variant(
+                    "(uua(iiduba(ssa{sv}))a{sv})",
+                    (int(serial), 1, new_lms, apply_props),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            log(desc)
+            return True
+        except Exception as exc:
+            log(f"ApplyMonitorsConfig({desc}) failed: {exc}")
+            return False
+
+    def _query_display_state(self) -> tuple[str | None, list[str]]:
+        """Returns (builtin_connector, [active_external_connectors_needing_mirror])."""
+        state = self._get_display_state_raw()
+        if state is None:
+            return None, []
+
+        _serial, monitors, logical_monitors, _props = state
+        is_builtin: dict[str, bool] = {}
+        for (conn, _v, _p, _s), _modes, mprops in monitors:
+            is_builtin[conn] = bool(mprops.get("is-builtin", False))
+
+        builtin_conn: str | None = None
+        ext_conns: list[str] = []
+
+        for _x, _y, _scale, _transform, _primary, lm_mons, _lm_props in logical_monitors:
+            conns = [c for (c, _v, _p, _s) in lm_mons]
+            has_builtin = any(is_builtin.get(c, False) for c in conns)
+            if has_builtin:
+                builtin_conn = next(c for c in conns if is_builtin.get(c, False))
+                # Any external already sharing this logical monitor is natively mirrored.
+                continue
+            for c in conns:
+                if not is_builtin.get(c, False):
+                    ext_conns.append(c)
+
+        return builtin_conn, ext_conns
+
+    def _disable_external_monitors(self) -> bool:
+        """Disable active external displays, leaving only builtin display active (temporary)."""
+        state = self._get_display_state_raw()
+        if state is None:
+            return False
+        serial, monitors, logical_monitors, props = state
+
+        is_builtin: dict[str, bool] = {}
+        cur_mode: dict[str, str] = {}
+        for (conn, _v, _p, _s), modes, mprops in monitors:
+            is_builtin[conn] = bool(mprops.get("is-builtin", False))
+            for mode_id, _w, _h, _r, _ps, _ss, mp in modes:
+                if mp.get("is-current"):
+                    cur_mode[conn] = mode_id
+                    break
+
+        builtin_entry = None
+        has_active_external = False
+        for _x, _y, scale, transform, _primary, lm_mons, _lm_props in logical_monitors:
+            for (c, _v, _p, _s) in lm_mons:
+                if is_builtin.get(c, False):
+                    if c in cur_mode:
+                        builtin_entry = (0, 0, float(scale), int(transform), True, [(c, cur_mode[c], {})])
+                else:
+                    has_active_external = True
+
+        if not builtin_entry or not has_active_external:
+            return False
+
+        return self._apply_monitors_config(
+            serial, [builtin_entry], props, "disabled external monitors (mode=off)"
+        )
+
+    def _ensure_externals_enabled(self, make_external_primary: bool) -> bool:
+        """Re-enable connected external monitors that are currently turned off."""
+        state = self._get_display_state_raw()
+        if state is None:
+            return False
+        serial, monitors, logical_monitors, props = state
+
+        mon_info: dict[str, dict] = {}
+        for (conn, _v, _p, _s), modes, mprops in monitors:
+            cur_mode = None
+            pref_mode = None
+            mode_map = {}
+            for mid, w, h, _r, pref_scale, sup_scales, mp in modes:
+                mode_map[mid] = {
+                    "w": int(w),
+                    "h": int(h),
+                    "pref_scale": float(pref_scale),
+                    "sup_scales": [float(s) for s in sup_scales],
+                }
+                if mp.get("is-current"):
+                    cur_mode = mid
+                if mp.get("is-preferred"):
+                    pref_mode = mid
+            if not pref_mode and modes:
+                pref_mode = modes[0][0]
+            mon_info[conn] = {
+                "is_builtin": bool(mprops.get("is-builtin", False)),
+                "current_mode": cur_mode,
+                "preferred_mode": pref_mode,
+                "modes": mode_map,
+            }
+
+        active_conns: set[str] = set()
+        builtin_lm = None
+        for x, y, scale, transform, _primary, lm_mons, _lm_props in logical_monitors:
+            for (c, _v, _p, _s) in lm_mons:
+                active_conns.add(c)
+                if mon_info.get(c, {}).get("is_builtin"):
+                    m_id = mon_info[c]["current_mode"] or mon_info[c]["preferred_mode"]
+                    if m_id:
+                        builtin_lm = (x, y, float(scale), int(transform), c, m_id)
+
+        disabled_exts = [
+            c for c, info in mon_info.items()
+            if not info["is_builtin"] and c not in active_conns and info["preferred_mode"]
+        ]
+        if not disabled_exts or not builtin_lm:
+            return False
+
+        _bx, _by, b_scale, b_transform, b_conn, b_mode = builtin_lm
+        b_dims = mon_info[b_conn]["modes"][b_mode]
+        bw, bh = b_dims["w"], b_dims["h"]
+        if b_transform in (1, 3, 5, 7):
+            bw, bh = bh, bw
+        layout_mode = int(props.get("layout-mode", 1))
+        b_step_w = int(round(bw / b_scale)) if layout_mode == 1 else int(bw)
+
+        new_lms = [
+            (0, 0, b_scale, b_transform, not make_external_primary, [(b_conn, b_mode, {})])
+        ]
+        cur_x = b_step_w
+        for idx, ec in enumerate(disabled_exts):
+            em = mon_info[ec]
+            emode = em["preferred_mode"]
+            edims = em["modes"][emode]
+            sup = edims["sup_scales"] or [1.0]
+            escale = edims["pref_scale"] if edims["pref_scale"] in sup else (1.0 if 1.0 in sup else sup[0])
+            new_lms.append((
+                int(cur_x),
+                0,
+                float(escale),
+                0,
+                bool(make_external_primary and idx == 0),
+                [(ec, emode, {})],
+            ))
+            ew = edims["w"]
+            cur_x += int(round(ew / escale)) if layout_mode == 1 else int(ew)
+
+        return self._apply_monitors_config(
+            serial, new_lms, props, f"re-enabled external monitor(s): {disabled_exts}"
+        )
+
+    def _set_primary_monitor(self, target_conn: str) -> str:
+        """Temporarily switch Mutter's primary logical monitor to target_conn (method=1).
+
+        Returns 'already', 'changed', or 'failed'.
+        """
+        state = self._get_display_state_raw()
+        if state is None:
+            return "failed"
+
+        serial, monitors, logical_monitors, props = state
+        cur_mode: dict[str, str] = {}
+        for (conn, _v, _p, _s), modes, _mprops in monitors:
+            for mode_id, _w, _h, _r, _ps, _ss, mp in modes:
+                if mp.get("is-current"):
+                    cur_mode[conn] = mode_id
+                    break
+
+        already_primary = False
+        found_target = False
+        new_lms = []
+        for x, y, scale, transform, primary, lm_mons, _lm_props in logical_monitors:
+            conns = [c for (c, _v, _p, _s) in lm_mons]
+            is_target = target_conn in conns
+            if is_target:
+                found_target = True
+                if primary:
+                    already_primary = True
+            mon_specs = []
+            for c in conns:
+                if c not in cur_mode:
+                    return "failed"
+                mon_specs.append((c, cur_mode[c], {}))
+            new_lms.append((x, y, float(scale), int(transform), bool(is_target), mon_specs))
+
+        if not found_target:
+            return "failed"
+        if already_primary:
+            return "already"
+
+        ok = self._apply_monitors_config(
+            serial, new_lms, props, f"primary monitor switched to {target_conn} (temporary)"
+        )
+        return "changed" if ok else "failed"
+
+    def _reconcile(self) -> bool:
+        self.debounce_id = 0
+        if self.sleeping:
+            if self.active_mirrors:
+                self._stop_all_mirrors()
+            return False
+        mode = load_mode()
+
+        if mode == "off":
+            if self.active_mirrors:
+                self._stop_all_mirrors()
+            self.promoted_external_primary = False
+            self._disable_external_monitors()
+            return False
+
+        if self._ensure_externals_enabled(make_external_primary=(mode == "pad")):
+            self.promoted_external_primary = (mode == "pad")
+            self._schedule_reconcile(500)
+            return False
+
+        builtin_conn, ext_conns = self._query_display_state()
+
+        if mode == "pad":
+            if self.active_mirrors:
+                self._stop_all_mirrors()
+            if builtin_conn and ext_conns:
+                res = self._set_primary_monitor(ext_conns[0])
+                if res in ("already", "changed"):
+                    self.promoted_external_primary = True
+            else:
+                self.promoted_external_primary = False
+            return False
+
+        if mode == "mirror":
+            if builtin_conn and ext_conns:
+                res = self._set_primary_monitor(builtin_conn)
+                self.promoted_external_primary = False
+                if res == "changed":
+                    self._schedule_reconcile(450)
+                    return False
+            else:
+                self.promoted_external_primary = False
+                if self.active_mirrors:
+                    self._stop_all_mirrors()
+                return False
+        else:
+            # mode == "extend"
+            if self.active_mirrors:
+                self._stop_all_mirrors()
+            if self.promoted_external_primary:
+                if builtin_conn and ext_conns:
+                    self._set_primary_monitor(builtin_conn)
+                self.promoted_external_primary = False
+            return False
+
+        wanted = set(ext_conns)
+        # Stop mirrors for disconnected/disabled externals
+        for conn in list(self.active_mirrors.keys()):
+            if conn not in wanted:
+                log(f"external {conn} gone; stopping mirror")
+                self.active_mirrors.pop(conn).stop()
+
+        # Start mirrors for newly active externals
+        for conn in ext_conns:
+            if conn in self.active_mirrors:
+                continue
+            sess = MirrorSession(
+                app=self,
+                bus=self.bus,
+                src_connector=builtin_conn,
+                dst_connector=conn,
+                on_ended=lambda c=conn: self._on_mirror_ended(c),
+            )
+            if sess.start():
+                self.active_mirrors[conn] = sess
+
+        return False
+
+    def _on_mirror_ended(self, conn: str) -> None:
+        self.active_mirrors.pop(conn, None)
+        if self.reconnect_id:
+            GLib.source_remove(self.reconnect_id)
+        # Re-check after 1s in case it was a transient compositor reset
+        self.reconnect_id = GLib.timeout_add(1000, self._reconcile_after_end)
+
+    def _reconcile_after_end(self) -> bool:
+        self.reconnect_id = 0
+        self._reconcile()
+        return False
+
+
+def main() -> int:
+    Gst.init(None)
+    app = DpMirrorDaemon()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

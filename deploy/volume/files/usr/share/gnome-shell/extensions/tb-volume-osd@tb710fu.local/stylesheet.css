@@ -1,0 +1,25 @@
+/* TB710FU 右侧竖向音量 OSD（扩展样式，只在 tb-volume-osd 里生效） */
+
+/* 背景沿用 GNOME 系统 OSD 的深灰胶囊（light/dark 两套主题里 OSD 都是这个色） */
+.tb-volume-osd {
+  background-color: #2e2e33;
+  border: 1px solid rgba(255, 255, 255, 0.02);
+  border-radius: 999px;
+  padding: 14px 12px;
+  spacing: 12px;
+  color: #ffffff;
+}
+
+.tb-volume-icon {
+  icon-size: 32px;
+}
+
+/* 竖向进度条：宽度/高度以及取色都在 extension.js 的 vfunc_repaint 里用 */
+.tb-volume-bar {
+  min-width: 10px;
+  min-height: 200px;
+  -tb-volume-thickness: 10px;
+  -tb-volume-background-color: rgba(255, 255, 255, 0.3);
+  -tb-volume-active-color: #ffffff;
+  -tb-volume-overdrive-color: #e01b24;
+}

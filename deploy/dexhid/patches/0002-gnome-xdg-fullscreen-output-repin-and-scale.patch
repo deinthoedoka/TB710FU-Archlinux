@@ -1,0 +1,511 @@
+diff --git a/crates/dexhid/src/ui.rs b/crates/dexhid/src/ui.rs
+index bec0f83..ccb9b3c 100644
+--- a/crates/dexhid/src/ui.rs
++++ b/crates/dexhid/src/ui.rs
+@@ -47,10 +47,12 @@ const WIN: usize = 1;
+ #[derive(Default)]
+ struct OutInfo {
+     reg: u32,
++    version: u32,
+     name: String,
+     mode: (i32, i32),
+     scale: i32,
+     transform: u32,
++    done: bool,
+     proxy: Option<wl_output::WlOutput>,
+ }
+ 
+@@ -85,6 +87,8 @@ struct St {
+     input: Vec<In>,
+     /// the surfaces' ids by slot (to route wl_touch / wl_pointer events)
+     surf_ids: [Option<ObjectId>; 2],
++    /// wl_output ObjectIds each surface slot currently occupies (via wl_surface enter/leave)
++    surf_outputs: [Vec<ObjectId>; 2],
+     touch_slot: HashMap<i32, usize>,
+     ptr_slot: Option<usize>,
+     ptr_pos: (f64, f64),
+@@ -95,6 +99,14 @@ impl St {
+         let id = s.id();
+         self.surf_ids.iter().position(|x| x.as_ref() == Some(&id))
+     }
++
++    fn output_name_of(&self, oid: &ObjectId) -> String {
++        self.outputs
++            .iter()
++            .find(|o| o.proxy.as_ref().is_some_and(|p| p.id() == *oid))
++            .map(|o| if o.name.is_empty() { format!("reg#{}", o.reg) } else { o.name.clone() })
++            .unwrap_or_else(|| format!("stale({})", oid))
++    }
+ }
+ 
+ impl Dispatch<wl_registry::WlRegistry, ()> for St {
+@@ -109,15 +121,25 @@ impl Dispatch<wl_registry::WlRegistry, ()> for St {
+                 "zxdg_decoration_manager_v1" => st.deco = Some(reg.bind(name, 1, qh, ())),
+                 "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(7), qh, ())),
+                 "wl_output" => {
+-                    let o: wl_output::WlOutput = reg.bind(name, version.min(4), qh, name);
+-                    st.outputs.push(OutInfo { reg: name, scale: 1, proxy: Some(o), ..Default::default() });
++                    let ver = version.min(4);
++                    let o: wl_output::WlOutput = reg.bind(name, ver, qh, name);
++                    st.outputs.push(OutInfo { reg: name, version: ver, scale: 1, done: ver < 2, proxy: Some(o), ..Default::default() });
+                     st.outputs_changed = true;
+                 }
+                 _ => {}
+             },
+             wl_registry::Event::GlobalRemove { name } => {
+                 if let Some(i) = st.outputs.iter().position(|o| o.reg == name) {
+-                    st.outputs.remove(i);
++                    let removed = st.outputs.remove(i);
++                    if let Some(p) = removed.proxy {
++                        let oid = p.id();
++                        for outs in &mut st.surf_outputs {
++                            outs.retain(|x| x != &oid);
++                        }
++                        if removed.version >= 3 {
++                            p.release();
++                        }
++                    }
+                     st.outputs_changed = true;
+                 }
+             }
+@@ -144,7 +166,14 @@ impl Dispatch<wl_output::WlOutput, u32> for St {
+                 o.mode = (width, height);
+                 st.outputs_changed = true;
+             }
+-            wl_output::Event::Scale { factor } => o.scale = factor.max(1),
++            wl_output::Event::Scale { factor } => {
++                o.scale = factor.max(1);
++                st.outputs_changed = true;
++            }
++            wl_output::Event::Done => {
++                o.done = true;
++                st.outputs_changed = true;
++            }
+             _ => {}
+         }
+     }
+@@ -313,10 +342,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
+     }
+ }
+ 
++impl Dispatch<wl_surface::WlSurface, ()> for St {
++    fn event(st: &mut Self, surf: &wl_surface::WlSurface, ev: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
++        let Some(slot) = st.slot_of(surf) else { return };
++        match ev {
++            wl_surface::Event::Enter { output } => {
++                let oid = output.id();
++                if !st.surf_outputs[slot].contains(&oid) {
++                    st.surf_outputs[slot].push(oid);
++                }
++            }
++            wl_surface::Event::Leave { output } => {
++                let oid = output.id();
++                st.surf_outputs[slot].retain(|x| x != &oid);
++            }
++            _ => {}
++        }
++    }
++}
++
+ delegate_noop!(St: ignore wl_compositor::WlCompositor);
+ delegate_noop!(St: ignore wl_shm::WlShm);
+ delegate_noop!(St: ignore wl_shm_pool::WlShmPool);
+-delegate_noop!(St: ignore wl_surface::WlSurface);
+ delegate_noop!(St: ignore wl_region::WlRegion);
+ delegate_noop!(St: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+ delegate_noop!(St: ignore wp_viewporter::WpViewporter);
+@@ -471,6 +518,10 @@ struct Surf {
+     dirty: Vec<Rect>,
+     dirty_full: bool,
+     first: bool,
++    /// wl_output registry name this surface was pinned to
++    output_reg: u32,
++    /// GNOME xdg_toplevel repin stage: 0 = not tried, 1 = tried unset+set_fullscreen
++    repin_stage: u8,
+ }
+ 
+ impl Drop for Surf {
+@@ -518,6 +569,8 @@ impl Surf {
+             dirty: vec![],
+             dirty_full: true,
+             first: true,
++            output_reg: 0,
++            repin_stage: 0,
+         }
+     }
+ 
+@@ -755,6 +808,7 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+         keymap: None,
+         input: vec![],
+         surf_ids: [None, None],
++        surf_outputs: [vec![], vec![]],
+         touch_slot: HashMap::new(),
+         ptr_slot: None,
+         ptr_pos: (0.0, 0.0),
+@@ -806,6 +860,15 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+     let mut published_gen = 0u64;
+     let mut mirror_seen = 0u64;
+     let mut half = sh.half_res.load(Ordering::SeqCst);
++    const REPIN_SETTLE_MS: i64 = 120;
++    const REPIN_ESCALATE_MS: i64 = 280;
++    const REPIN_STABLE_RESET_MS: i64 = 1500;
++    const REPIN_MAX_ATTEMPTS: u8 = 6;
++    let mut repin_attempts: u8 = 0;
++    let mut repin_due_ms: Option<i64> = None;
++    let mut repin_not_before_ms: i64 = 0;
++    let mut stable_since_ms: Option<i64> = None;
++    let mut force_recreate = false;
+ 
+     let internal = |outs: &[OutInfo]| -> Option<usize> {
+         if cfg.internal_output != "auto" {
+@@ -815,6 +878,13 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+         }
+         outs.iter().position(|o| o.name.starts_with("DSI") || o.name.starts_with("eDP") || o.name.starts_with("LVDS")).or(if outs.is_empty() { None } else { Some(0) })
+     };
++    let strict_internal = |outs: &[OutInfo]| -> Option<usize> {
++        let ready = |o: &OutInfo| o.done && o.proxy.is_some() && o.mode.0 > 0 && o.mode.1 > 0;
++        if cfg.internal_output != "auto" {
++            return outs.iter().position(|o| ready(o) && o.name == cfg.internal_output);
++        }
++        outs.iter().position(|o| ready(o) && (o.name.starts_with("DSI") || o.name.starts_with("eDP") || o.name.starts_with("LVDS")))
++    };
+ 
+     loop {
+         sh.ui_heartbeat.store(mono_ms(), Ordering::SeqCst);
+@@ -924,108 +994,230 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+                 s.dirty_full = true;
+             }
+         }
++        // GNOME xdg_toplevel self-healing: keep main surface pinned to internal output across mode/scale changes
++        let mut main_misplaced = false;
++        if let Some(s) = surf.as_mut() {
++            if let Some(oi) = strict_internal(&st.outputs).or_else(|| internal(&st.outputs)) {
++                let o = &st.outputs[oi];
++                let new_scale = o.scale.max(1);
++                if o.reg == s.output_reg && new_scale != s.scale {
++                    s.scale = new_scale;
++                    if st.viewporter.is_some() {
++                        s.rs = if half && s.kind == UiKind::Overlay { new_scale as f32 * 0.5 } else { new_scale as f32 };
++                    } else {
++                        s.rs = new_scale as f32;
++                        s.surface.set_buffer_scale(new_scale);
++                    }
++                    s.dirty_full = true;
++                    println!("UI-SCALE output={} scale={} render_scale={}", o.name, s.scale, s.rs);
++                }
++            }
++            if s.layer.is_none() && s.xdg.is_some() {
++                if let Some(oi) = strict_internal(&st.outputs) {
++                    let target_reg = st.outputs[oi].reg;
++                    let target_oid = st.outputs[oi].proxy.as_ref().unwrap().id();
++                    let target_name = st.outputs[oi].name.clone();
++                    let cur_outs = &st.surf_outputs[MAIN];
++                    let on_target_only = cur_outs.len() == 1 && cur_outs[0] == target_oid;
++                    let now = mono_ms();
++
++                    if on_target_only {
++                        s.output_reg = target_reg;
++                        s.repin_stage = 0;
++                        repin_due_ms = None;
++                        let since = *stable_since_ms.get_or_insert(now);
++                        if repin_attempts > 0 && now - since >= REPIN_STABLE_RESET_MS {
++                            repin_attempts = 0;
++                            repin_not_before_ms = 0;
++                        }
++                    } else {
++                        let on_wrong_output = cur_outs.iter().any(|oid| oid != &target_oid);
++                        let stale_output = s.output_reg != target_reg;
++                        let orphaned_mapped = s.mapped && cur_outs.is_empty();
++                        if on_wrong_output || stale_output || orphaned_mapped {
++                            main_misplaced = on_wrong_output;
++                            if let Some(since) = stable_since_ms.take() {
++                                if now - since >= REPIN_STABLE_RESET_MS {
++                                    repin_attempts = 0;
++                                    repin_not_before_ms = 0;
++                                }
++                            }
++                            if repin_attempts < REPIN_MAX_ATTEMPTS {
++                                let earliest = (now + REPIN_SETTLE_MS).max(repin_not_before_ms);
++                                let due = *repin_due_ms.get_or_insert(earliest);
++                                if now >= due {
++                                    let actual: Vec<String> = cur_outs.iter().map(|id| st.output_name_of(id)).collect();
++                                    let reason = if on_wrong_output {
++                                        "wrong-output"
++                                    } else if stale_output {
++                                        "stale-output"
++                                    } else {
++                                        "orphaned"
++                                    };
++                                    repin_attempts = repin_attempts.saturating_add(1);
++                                    if s.repin_stage == 0 {
++                                        if let (Some(out), Some((_, tl, _))) = (st.outputs[oi].proxy.as_ref(), s.xdg.as_ref()) {
++                                            println!(
++                                                "UI-REPIN reason={} action=set-fullscreen target={} actual={:?} attempt={}",
++                                                reason, target_name, actual, repin_attempts
++                                            );
++                                            tl.unset_fullscreen();
++                                            tl.set_fullscreen(Some(out));
++                                            s.surface.commit();
++                                            s.output_reg = target_reg;
++                                            s.repin_stage = 1;
++                                            repin_due_ms = Some(now + REPIN_ESCALATE_MS);
++                                        }
++                                    } else {
++                                        println!(
++                                            "UI-REPIN reason={} action=recreate target={} actual={:?} attempt={}",
++                                            reason, target_name, actual, repin_attempts
++                                        );
++                                        force_recreate = true;
++                                        let shift = repin_attempts.saturating_sub(2).min(3);
++                                        let backoff = REPIN_ESCALATE_MS.saturating_mul(1i64 << shift);
++                                        repin_not_before_ms = now + backoff;
++                                        repin_due_ms = None;
++                                    }
++                                }
++                            } else {
++                                repin_due_ms = None;
++                            }
++                        } else {
++                            repin_due_ms = None;
++                        }
++                    }
++                }
++            }
++        }
+         let cur_kind = surf.as_ref().map(|s| s.kind).unwrap_or(UiKind::None);
+         let cur_epoch = surf.as_ref().map(|s| s.epoch);
+-        if cur_kind != want.0 || (want.0 != UiKind::None && cur_epoch != Some(want.2)) {
++        let daemon_changed = cur_kind != want.0 || (want.0 != UiKind::None && cur_epoch != Some(want.2));
++        if daemon_changed {
++            repin_attempts = 0;
++            repin_due_ms = None;
++            repin_not_before_ms = 0;
++            stable_since_ms = None;
++            force_recreate = false;
++        }
++        if daemon_changed || force_recreate {
++            let was_recreate = force_recreate;
++            force_recreate = false;
+             surf = None; // drop destroys
+             st.surf_ids[MAIN] = None;
++            st.surf_outputs[MAIN].clear();
+             st.configured[MAIN] = None;
+             st.closed[MAIN] = false;
+             st.frame_pending[MAIN] = false;
+             st.frame_done[MAIN] = false;
+             st.input.retain(|e| !matches!(e, In::Down(MAIN, ..) | In::Motion(MAIN, ..) | In::Up(MAIN, _)));
++            if was_recreate {
++                last_geo = None;
++                main_misplaced = false;
++            }
+             if want.0 != UiKind::None {
+-                let Some(oi) = internal(&st.outputs) else {
+-                    lost("no output to show the UI on".into());
+-                    return;
+-                };
+-                let out = st.outputs[oi].proxy.clone().unwrap();
+-                let s = comp.create_surface(&qh, ());
+-                st.surf_ids[MAIN] = Some(s.id());
+-                let scale = st.outputs[oi].scale.max(1);
+-                let (lw, lh) = logical_size(&st.outputs[oi]);
+-                let ppm = ppm_of(&st.outputs[oi], &cfg);
+-                let mut sf = Surf::new(MAIN, want.0, want.2, s.clone(), scale);
+-                sf.screen = (lw as f32, lh as f32);
+-                if let Some(ls) = &st.layer {
+-                    use zwlr_layer_surface_v1::Anchor;
+-                    let l = ls.get_layer_surface(&s, Some(&out), zwlr_layer_shell_v1::Layer::Overlay, "dexhid".into(), &qh, ());
+-                    l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+-                    l.set_exclusive_zone(-1);
+-                    match want.0 {
+-                        UiKind::Pill => {
+-                            let ((sw, sh_), origin) = look::pill_surface(lw as f32, ppm);
+-                            l.set_anchor(Anchor::Top);
+-                            l.set_size(sw as u32, sh_ as u32);
+-                            sf.origin = origin;
+-                        }
+-                        UiKind::Prompt => {
+-                            // a small centred surface: the card + its shadow (no anchor = centred)
+-                            let ((sw, sh_), origin) = look::prompt_surface(lw as f32, lh as f32, ppm);
+-                            l.set_size(sw as u32, sh_ as u32);
+-                            sf.origin = origin;
+-                        }
+-                        _ => {
+-                            l.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+-                            l.set_size(0, 0);
++                let target_oi = strict_internal(&st.outputs).or_else(|| {
++                    if cfg.internal_output == "auto" {
++                        internal(&st.outputs)
++                    } else {
++                        None
++                    }
++                });
++                if let Some(oi) = target_oi {
++                    let out = st.outputs[oi].proxy.clone().unwrap();
++                    let s = comp.create_surface(&qh, ());
++                    st.surf_ids[MAIN] = Some(s.id());
++                    let scale = st.outputs[oi].scale.max(1);
++                    let (lw, lh) = logical_size(&st.outputs[oi]);
++                    let ppm = ppm_of(&st.outputs[oi], &cfg);
++                    let mut sf = Surf::new(MAIN, want.0, want.2, s.clone(), scale);
++                    sf.output_reg = st.outputs[oi].reg;
++                    sf.screen = (lw as f32, lh as f32);
++                    if let Some(ls) = &st.layer {
++                        use zwlr_layer_surface_v1::Anchor;
++                        let l = ls.get_layer_surface(&s, Some(&out), zwlr_layer_shell_v1::Layer::Overlay, "dexhid".into(), &qh, ());
++                        l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
++                        l.set_exclusive_zone(-1);
++                        match want.0 {
++                            UiKind::Pill => {
++                                let ((sw, sh_), origin) = look::pill_surface(lw as f32, ppm);
++                                l.set_anchor(Anchor::Top);
++                                l.set_size(sw as u32, sh_ as u32);
++                                sf.origin = origin;
++                            }
++                            UiKind::Prompt => {
++                                // a small centred surface: the card + its shadow (no anchor = centred)
++                                let ((sw, sh_), origin) = look::prompt_surface(lw as f32, lh as f32, ppm);
++                                l.set_size(sw as u32, sh_ as u32);
++                                sf.origin = origin;
++                            }
++                            _ => {
++                                l.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
++                                l.set_size(0, 0);
++                            }
+                         }
++                        sf.layer = Some(l);
++                    } else if let Some(wm) = &st.wm {
++                        let xs = wm.get_xdg_surface(&s, &qh, MAIN);
++                        let tl = xs.get_toplevel(&qh, MAIN);
++                        tl.set_title("DexHid".into());
++                        tl.set_app_id("org.dexhid.DexHid".into());
++                        tl.set_fullscreen(Some(&out));
++                        sf.xdg = Some((xs, tl, None));
+                     }
+-                    sf.layer = Some(l);
+-                } else if let Some(wm) = &st.wm {
+-                    let xs = wm.get_xdg_surface(&s, &qh, MAIN);
+-                    let tl = xs.get_toplevel(&qh, MAIN);
+-                    tl.set_title("DexHid".into());
+-                    tl.set_app_id("org.dexhid.DexHid".into());
+-                    tl.set_fullscreen(Some(&out));
+-                    sf.xdg = Some((xs, tl, None));
+-                }
+-                if let Some(vp) = &st.viewporter {
+-                    sf.viewport = Some(vp.get_viewport(&s, &qh, ()));
+-                    sf.rs = if half && want.0 == UiKind::Overlay { scale as f32 * 0.5 } else { scale as f32 };
+-                } else {
+-                    s.set_buffer_scale(scale);
++                    if let Some(vp) = &st.viewporter {
++                        sf.viewport = Some(vp.get_viewport(&s, &qh, ()));
++                        sf.rs = if half && want.0 == UiKind::Overlay { scale as f32 * 0.5 } else { scale as f32 };
++                    } else {
++                        s.set_buffer_scale(scale);
++                    }
++                    s.commit();
++                    println!("UI-SURFACE kind={} via={} output={} scale={} render_scale={}", want.0.name(), if sf.layer.is_some() { "layer-shell" } else { "xdg-fullscreen" }, st.outputs[oi].name, scale, sf.rs);
++                    surf = Some(sf);
++                } else if st.outputs.is_empty() {
++                    lost("no output to show the UI on".into());
++                    return;
+                 }
+-                s.commit();
+-                println!("UI-SURFACE kind={} via={} output={} scale={} render_scale={}", want.0.name(), if sf.layer.is_some() { "layer-shell" } else { "xdg-fullscreen" }, st.outputs[oi].name, scale, sf.rs);
+-                surf = Some(sf);
+             }
+         }
+         if st.closed[MAIN] && surf.is_some() {
+             lost("surface closed by the compositor".into());
+             return;
+         }
+-        // configure -> size, geometry
+-        if let (Some(s), Some((w, h))) = (surf.as_mut(), st.configured[MAIN]) {
+-            let (mut w, mut h) = (w as i32, h as i32);
+-            if let Some(oi) = internal(&st.outputs) {
+-                let o = &st.outputs[oi];
+-                let (lw, lh) = logical_size(o);
+-                if w == 0 {
+-                    w = lw;
+-                }
+-                if h == 0 {
+-                    h = lh;
+-                }
+-                if s.kind == UiKind::Overlay {
+-                    let t = Transform::from_name(&cfg.touch_transform).unwrap_or(Transform::from_wl(o.transform));
+-                    let g = Geometry { w: w as f32, h: h as f32, transform: t, native_mm: cfg.size_mm, tmax: cfg.tmax };
+-                    if last_geo != Some(g) {
+-                        last_geo = Some(g);
+-                        println!("UI-GEOMETRY w={} h={} transform={} ppm={:.2} output={}", w, h, t.name(), g.px_per_mm(), o.name);
+-                        sh.send(Cmd::Geometry(g));
++        // configure -> size, geometry (skip bogus foreign-output dimensions while repinning)
++        if !main_misplaced {
++            if let (Some(s), Some((w, h))) = (surf.as_mut(), st.configured[MAIN]) {
++                let (mut w, mut h) = (w as i32, h as i32);
++                if let Some(oi) = strict_internal(&st.outputs).or_else(|| internal(&st.outputs)) {
++                    let o = &st.outputs[oi];
++                    let (lw, lh) = logical_size(o);
++                    if w == 0 {
++                        w = lw;
++                    }
++                    if h == 0 {
++                        h = lh;
++                    }
++                    if s.kind == UiKind::Overlay {
++                        let t = Transform::from_name(&cfg.touch_transform).unwrap_or(Transform::from_wl(o.transform));
++                        let g = Geometry { w: w as f32, h: h as f32, transform: t, native_mm: cfg.size_mm, tmax: cfg.tmax };
++                        if last_geo != Some(g) {
++                            last_geo = Some(g);
++                            println!("UI-GEOMETRY w={} h={} transform={} ppm={:.2} output={}", w, h, t.name(), g.px_per_mm(), o.name);
++                            sh.send(Cmd::Geometry(g));
++                        }
++                    }
++                    if s.layer.is_none() {
++                        s.screen = (w as f32, h as f32);
+                     }
+                 }
+-                if s.layer.is_none() {
+-                    s.screen = (w as f32, h as f32);
+-                }
+-            }
+-            if (w, h) != (s.w, s.h) {
+-                s.w = w;
+-                s.h = h;
+-                if let Some(vp) = &s.viewport {
+-                    vp.set_destination(w.max(1), h.max(1));
++                if (w, h) != (s.w, s.h) {
++                    s.w = w;
++                    s.h = h;
++                    if let Some(vp) = &s.viewport {
++                        vp.set_destination(w.max(1), h.max(1));
++                    }
++                    s.dirty_full = true;
+                 }
+-                s.dirty_full = true;
+             }
+         }
+         // the app window: open on request, follow the daemon's view
+@@ -1083,6 +1275,7 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+             seen_win = sh.win_ver.load(Ordering::SeqCst);
+             win = None;
+             st.surf_ids[WIN] = None;
++            st.surf_outputs[WIN].clear();
+             st.frame_pending[WIN] = false;
+             println!("UI-WINDOW t={} closed by request", mono_ms());
+         }
+@@ -1121,6 +1314,7 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+             st.closed[WIN] = false;
+             win = None;
+             st.surf_ids[WIN] = None;
++            st.surf_outputs[WIN].clear();
+             println!("UI-WINDOW t={} closed", mono_ms());
+             sh.send(Cmd::WindowClosed);
+         }
+@@ -1272,7 +1466,8 @@ pub fn run(sh: SharedRef, wake_rd: i32) {
+         }
+         let Some(guard) = q.prepare_read() else { continue };
+         let wlfd = guard.connection_fd().as_raw_fd();
+-        let r = poll_in(&[wlfd, wake_rd], -1);
++        let timeout_ms = repin_due_ms.map(|due| (due - mono_ms()).clamp(1, 1000) as i32).unwrap_or(-1);
++        let r = poll_in(&[wlfd, wake_rd], timeout_ms);
+         if r[0] {
+             if let Err(e) = guard.read() {
+                 if !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock) {

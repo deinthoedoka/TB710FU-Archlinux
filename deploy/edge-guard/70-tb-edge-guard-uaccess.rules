@@ -1,0 +1,3 @@
+# TB710FU: grant uaccess ACL on the Edge Guard virtual touchscreen so user
+# session daemons (tb-power-key wake-on-touch) can open it alongside libinput.
+ACTION=="add|change", SUBSYSTEM=="input", ATTRS{name}=="TB710FU TouchScreen", TAG+="uaccess"

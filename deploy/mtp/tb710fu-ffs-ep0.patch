@@ -1,0 +1,99 @@
+diff --git a/src/usb_gadget.c b/src/usb_gadget.c
+index 4558568..d8638bb 100644
+--- a/src/usb_gadget.c
++++ b/src/usb_gadget.c
+@@ -755,6 +755,16 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 
+ 	while (!ctx->stop)
+ 	{
++		if (ctx->usb_device < 0)
++		{
++			/* [tb710fu] The fd was closed but the loop kept going. Without
++			 * this guard FD_SET() would put a dead (or worse, recycled)
++			 * descriptor into the set and select() would spin on EBADF at
++			 * ~100k calls/s, pinning one core at 100%. */
++			PRINT_ERROR("handle_ffs_ep0 : usb_device fd is invalid, leaving");
++			goto end;
++		}
++
+ 		FD_ZERO(&read_set);
+ 		FD_SET(ctx->usb_device, &read_set);
+ 
+@@ -768,9 +778,6 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 			ret = select(ctx->usb_device+1, &read_set, NULL, NULL, NULL);
+ 		}
+ 
+-		if(ctx->wait_connection && ret == 0 )
+-			continue;
+-
+ 		if( ret < 0 )
+ 		{
+ 			if( shutdown_requested )
+@@ -778,11 +785,37 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 				ctx->stop = 1;
+ 				goto end;
+ 			}
++			if( errno == EINTR )
++			{
++				/* Signal (SIGUSR1 from the transfer-cancel path, SIGCHLD...).
++				 * Not a disconnect: just re-arm the wait. */
++				continue;
++			}
++			if( errno == EBADF )
++			{
++				PRINT_ERROR("handle_ffs_ep0 : select EBADF (fd %d), leaving", ctx->usb_device);
++				goto end;
++			}
++			PRINT_ERROR("handle_ffs_ep0 : select error (%m)");
+ 			continue;
+ 		}
+ 
++		/* [tb710fu] ret == 0 is a timeout, NOT a disconnect.
++		 * The original code made the 40s idle timeout fall through to
++		 * `return ret`, which tore down the endpoints and made the host
++		 * see an unplug/replug every 45s. A timeout only means "nothing
++		 * happened for 40s", so keep waiting; the endless wait below is
++		 * the same state the loop ends up in anyway once the timeout has
++		 * expired once (timeout.tv_sec is zeroed right after the first
++		 * successful select). Disconnects are signalled by READ errors or
++		 * by FUNCTIONFS_DISABLE events, which still take the paths below. */
+ 		if( ret == 0 )
+-			return ret;
++		{
++			PRINT_DEBUG("handle_ffs_ep0 : idle timeout, keep waiting");
++			timeout.tv_sec = 0;
++			timeout.tv_usec = 0;
++			continue;
++		}
+ 
+ 		timeout.tv_sec = 0;
+ 
+@@ -790,6 +823,15 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 
+ 		if (ret < 0)
+ 		{
++			/* [tb710fu] EINTR/EAGAIN are transient (a signal such as the
++			 * SIGUSR1 used by the transfer-cancel path, or a non-blocking
++			 * read). Treating them as a disconnect tears the whole gadget
++			 * down and makes the host re-enumerate. */
++			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++			{
++				PRINT_DEBUG("handle_ffs_ep0 : Read interrupted (%m), retrying");
++				continue;
++			}
+ 			PRINT_ERROR("handle_ffs_ep0 : Read error %d (%m)", ret);
+ 			goto end;
+ 		}
+@@ -1180,6 +1222,12 @@ void deinit_usb_mtp_gadget(usb_gadget * usbctx)
+ 			{
+ 				PRINT_DEBUG("Closing End Point %d...",i);
+ 				close(usbctx->ep_handles[i] );
++				/* [tb710fu] Do not keep a stale (already closed) descriptor
++				 * number around: handle_ffs_ep0() tests
++				 * ep_handles[EP_DESCRIPTOR_IN] <= 0 to decide whether the
++				 * endpoints still need to be opened, and a reused number
++				 * (e.g. fd 0 when stdin is closed) makes that test lie. */
++				usbctx->ep_handles[i] = -1;
+ 			}
+ 			i++;
+ 		}

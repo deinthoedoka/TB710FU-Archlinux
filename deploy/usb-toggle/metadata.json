@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-usb-toggle@tb710fu",
+  "name": "TB710FU USB Mode Toggle",
+  "description": "Quick Settings toggle to switch USB between MTP file transfer and charge-only mode",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "version": 1
+}

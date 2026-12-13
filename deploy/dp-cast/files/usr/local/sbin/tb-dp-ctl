@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""TB710FU system-level DisplayPort suspend/resume helper.
+
+Prevents the SM8650 QMP combo PHY / MSM DP suspend-resume KMS deadlock:
+- `disable`: before s2idle, asks Mutter (temporary config, does not touch
+  monitors.xml) to drop external DP outputs so drm_mode_config_helper_suspend()
+  snapshots only DSI-1 active, then waits until DP-1 reports enabled=disabled.
+- `restore`: asynchronously after resume, waits for QMP PHY / HPD to settle,
+  then re-enables the external DP output if still connected.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pwd
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_FILE = Path("/run/tb-dp-suspend-state.json")
+DRM_ROOT = Path("/sys/class/drm")
+
+
+def log(msg: str) -> None:
+    print(f"tb-dp-ctl: {msg}", flush=True)
+
+
+def list_dp_connectors() -> list[dict[str, str]]:
+    res: list[dict[str, str]] = []
+    for path in sorted(glob.glob(str(DRM_ROOT / "card*-DP-*"))):
+        p = Path(path)
+        name = p.name.split("-", 1)[1] if "-" in p.name else p.name
+        try:
+            status = (p / "status").read_text().strip()
+        except OSError:
+            status = "unknown"
+        try:
+            enabled = (p / "enabled").read_text().strip()
+        except OSError:
+            enabled = "unknown"
+        try:
+            dpms = (p / "dpms").read_text().strip()
+        except OSError:
+            dpms = "unknown"
+        res.append(
+            {
+                "sysfs": str(p),
+                "connector": name,
+                "status": status,
+                "enabled": enabled,
+                "dpms": dpms,
+            }
+        )
+    return res
+
+
+def find_mutter_sessions() -> list[dict[str, object]]:
+    sessions: list[dict[str, object]] = []
+    for rundir in sorted(glob.glob("/run/user/*")):
+        base = os.path.basename(rundir)
+        if not base.isdigit():
+            continue
+        uid = int(base)
+        if uid < 1000:
+            continue
+        bus = Path(rundir) / "bus"
+        if not bus.exists():
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        sessions.append(
+            {
+                "uid": uid,
+                "user": pw.pw_name,
+                "rundir": rundir,
+                "bus": f"unix:path={bus}",
+            }
+        )
+    return sessions
+
+
+def run_as_user_python(user: str, bus_addr: str, code: str, payload: dict) -> tuple[int, str, str]:
+    env_cmd = [
+        "runuser",
+        "-u",
+        user,
+        "--",
+        "env",
+        f"DBUS_SESSION_BUS_ADDRESS={bus_addr}",
+        "python3",
+        "-c",
+        code,
+        json.dumps(payload),
+    ]
+    proc = subprocess.run(env_cmd, capture_output=True, text=True, timeout=8)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+USER_DISABLE_PY = r"""
+import json, sys
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+payload = json.loads(sys.argv[1])
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+state = bus.call_sync(
+    'org.gnome.Mutter.DisplayConfig',
+    '/org/gnome/Mutter/DisplayConfig',
+    'org.gnome.Mutter.DisplayConfig',
+    'GetCurrentState',
+    None, None, Gio.DBusCallFlags.NONE, 3000, None
+).unpack()
+
+serial, monitors, logical_monitors, props = state
+
+# Map connector -> {is_builtin, current_mode, preferred_mode, modes}
+mon_info = {}
+for (conn, vendor, product, mon_serial), modes, mprops in monitors:
+    cur_mode = None
+    pref_mode = None
+    mode_dims = {}
+    for mid, w, h, rate, pref_scale, sup_scales, mode_props in modes:
+        mode_dims[mid] = (w, h, rate, pref_scale)
+        if mode_props.get('is-current'):
+            cur_mode = mid
+        if mode_props.get('is-preferred'):
+            pref_mode = mid
+    if not pref_mode and modes:
+        pref_mode = modes[0][0]
+    mon_info[conn] = {
+        'is_builtin': bool(mprops.get('is-builtin', False)),
+        'current_mode': cur_mode,
+        'preferred_mode': pref_mode,
+        'mode_dims': mode_dims,
+    }
+
+builtin_lm = None
+external_lms = []
+for x, y, scale, transform, primary, lm_mons, lm_props in logical_monitors:
+    conns = [c for (c, _v, _p, _s) in lm_mons]
+    if any(mon_info.get(c, {}).get('is_builtin') for c in conns):
+        builtin_conn = next(c for c in conns if mon_info.get(c, {}).get('is_builtin'))
+        builtin_lm = {
+            'connector': builtin_conn,
+            'mode': mon_info[builtin_conn]['current_mode'] or mon_info[builtin_conn]['preferred_mode'],
+            'scale': float(scale),
+            'transform': int(transform),
+        }
+        for c in conns:
+            if c != builtin_conn:
+                external_lms.append({
+                    'connector': c,
+                    'mode': mon_info[c]['current_mode'] or mon_info[c]['preferred_mode'],
+                    'scale': float(scale),
+                    'transform': int(transform),
+                    'was_mirrored': True,
+                })
+    else:
+        for c in conns:
+            external_lms.append({
+                'connector': c,
+                'mode': mon_info[c]['current_mode'] or mon_info[c]['preferred_mode'],
+                'scale': float(scale),
+                'transform': int(transform),
+                'was_mirrored': False,
+            })
+
+if not builtin_lm or not external_lms:
+    print(json.dumps({'changed': False, 'reason': 'no active external monitor in mutter'}))
+    sys.exit(0)
+
+# Apply temporary (method=1) single-display config keeping builtin intact
+new_lms = [
+    (
+        0,
+        0,
+        float(builtin_lm['scale']),
+        int(builtin_lm['transform']),
+        True,
+        [(builtin_lm['connector'], builtin_lm['mode'], {})],
+    )
+]
+arg = GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (int(serial), 1, new_lms, {}))
+bus.call_sync(
+    'org.gnome.Mutter.DisplayConfig',
+    '/org/gnome/Mutter/DisplayConfig',
+    'org.gnome.Mutter.DisplayConfig',
+    'ApplyMonitorsConfig',
+    arg, None, Gio.DBusCallFlags.NONE, 4000, None
+)
+print(json.dumps({'changed': True, 'builtin': builtin_lm, 'externals': external_lms}))
+"""
+
+
+USER_RESTORE_PY = r"""
+import json, sys
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+saved = json.loads(sys.argv[1])
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+state = bus.call_sync(
+    'org.gnome.Mutter.DisplayConfig',
+    '/org/gnome/Mutter/DisplayConfig',
+    'org.gnome.Mutter.DisplayConfig',
+    'GetCurrentState',
+    None, None, Gio.DBusCallFlags.NONE, 3000, None
+).unpack()
+
+serial, monitors, logical_monitors, props = state
+
+mon_info = {}
+for (conn, vendor, product, mon_serial), modes, mprops in monitors:
+    cur_mode = None
+    pref_mode = None
+    mode_map = {}
+    for mid, w, h, rate, pref_scale, sup_scales, mode_props in modes:
+        mode_map[mid] = {
+            'w': int(w),
+            'h': int(h),
+            'rate': float(rate),
+            'pref_scale': float(pref_scale),
+            'sup_scales': [float(s) for s in sup_scales],
+        }
+        if mode_props.get('is-current'):
+            cur_mode = mid
+        if mode_props.get('is-preferred'):
+            pref_mode = mid
+    if not pref_mode and modes:
+        pref_mode = modes[0][0]
+    mon_info[conn] = {
+        'is_builtin': bool(mprops.get('is-builtin', False)),
+        'current_mode': cur_mode,
+        'preferred_mode': pref_mode,
+        'modes': mode_map,
+    }
+
+active_conns = set()
+builtin_lm = None
+for x, y, scale, transform, primary, lm_mons, lm_props in logical_monitors:
+    for (c, _v, _p, _s) in lm_mons:
+        active_conns.add(c)
+        if mon_info.get(c, {}).get('is_builtin'):
+            builtin_lm = {
+                'connector': c,
+                'mode': mon_info[c]['current_mode'] or mon_info[c]['preferred_mode'],
+                'scale': float(scale),
+                'transform': int(transform),
+            }
+
+if not builtin_lm:
+    print(json.dumps({'status': 'retry', 'reason': 'builtin not active yet'}))
+    sys.exit(0)
+
+# Check if any saved external is already active
+saved_exts = saved.get('externals', [])
+if any(e['connector'] in active_conns for e in saved_exts):
+    print(json.dumps({'status': 'already_active'}))
+    sys.exit(0)
+
+# Find saved externals that have appeared in Mutter monitor list
+ready_exts = [e for e in saved_exts if e['connector'] in mon_info]
+if not ready_exts:
+    print(json.dumps({'status': 'retry', 'reason': 'external not yet in mutter'}))
+    sys.exit(0)
+
+b_conn = builtin_lm['connector']
+b_mode = builtin_lm['mode']
+b_dims = mon_info[b_conn]['modes'][b_mode]
+b_w, b_h = b_dims['w'], b_dims['h']
+if builtin_lm['transform'] in (1, 3, 5, 7):
+    b_w, b_h = b_h, b_w
+b_logical_w = int(round(b_w / builtin_lm['scale']))
+
+new_lms = [
+    (
+        0,
+        0,
+        float(builtin_lm['scale']),
+        int(builtin_lm['transform']),
+        True,
+        [(b_conn, b_mode, {})],
+    )
+]
+
+cur_x = b_logical_w
+for ext in ready_exts:
+    ec = ext['connector']
+    em = mon_info[ec]
+    chosen_mode = ext.get('mode')
+    if chosen_mode not in em['modes']:
+        chosen_mode = em['preferred_mode']
+    md = em['modes'][chosen_mode]
+    # Pick a valid scale supported by the chosen mode
+    scale = float(ext.get('scale', md['pref_scale']))
+    sup = md['sup_scales']
+    if sup and all(abs(scale - s) > 0.01 for s in sup):
+        scale = 1.0 if any(abs(1.0 - s) < 0.01 for s in sup) else md['pref_scale']
+    transform = int(ext.get('transform', 0))
+    new_lms.append((cur_x, 0, float(scale), transform, False, [(ec, chosen_mode, {})]))
+    ew, eh = md['w'], md['h']
+    if transform in (1, 3, 5, 7):
+        ew, eh = eh, ew
+    cur_x += int(round(ew / scale))
+
+arg = GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (int(serial), 1, new_lms, {}))
+bus.call_sync(
+    'org.gnome.Mutter.DisplayConfig',
+    '/org/gnome/Mutter/DisplayConfig',
+    'org.gnome.Mutter.DisplayConfig',
+    'ApplyMonitorsConfig',
+    arg, None, Gio.DBusCallFlags.NONE, 4000, None
+)
+print(json.dumps({'status': 'restored', 'externals': [e['connector'] for e in ready_exts]}))
+"""
+
+
+def cmd_disable() -> int:
+    dps = list_dp_connectors()
+    active_dps = [d for d in dps if d["enabled"] == "enabled"]
+    if not active_dps:
+        log("no enabled DP connectors; nothing to disable")
+        return 0
+
+    sessions = find_mutter_sessions()
+    if not sessions:
+        log("no active user D-Bus session found; skipping DP disable")
+        return 0
+
+    disabled_any = False
+    for sess in sessions:
+        try:
+            rc, out, err = run_as_user_python(
+                str(sess["user"]), str(sess["bus"]), USER_DISABLE_PY, {}
+            )
+        except Exception as exc:
+            log(f"disable query failed for {sess['user']}: {exc}")
+            continue
+        if rc != 0:
+            log(f"disable failed for {sess['user']}: {err or out}")
+            continue
+        try:
+            res = json.loads(out)
+        except json.JSONDecodeError:
+            log(f"unexpected output from {sess['user']}: {out}")
+            continue
+        if res.get("changed"):
+            state_data = {
+                "uid": sess["uid"],
+                "user": sess["user"],
+                "bus": sess["bus"],
+                "builtin": res["builtin"],
+                "externals": res["externals"],
+                "saved_at": time.time(),
+            }
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state_data))
+            tmp.replace(STATE_FILE)
+            disabled_any = True
+            log(
+                f"disabled {[e['connector'] for e in res['externals']]} "
+                f"for {sess['user']} before suspend"
+            )
+            break
+
+    if not disabled_any:
+        return 0
+
+    # Wait until kernel confirms DP connector(s) are disabled
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        dps = list_dp_connectors()
+        if all(d["enabled"] != "enabled" for d in dps):
+            time.sleep(0.15)
+            log("all DP connectors disabled cleanly")
+            return 0
+        time.sleep(0.05)
+
+    log("warning: DP connector still reported enabled after 2.5s timeout")
+    return 0
+
+
+def cmd_restore() -> int:
+    if not STATE_FILE.exists():
+        log("no suspend state file; nothing to restore")
+        return 0
+
+    try:
+        saved = json.loads(STATE_FILE.read_text())
+    except Exception as exc:
+        log(f"failed to read state file: {exc}")
+        STATE_FILE.unlink(missing_ok=True)
+        return 0
+
+    # Let QMP combo PHY, pmic_glink altmode, and HPD settle after s2idle wake
+    time.sleep(2.0)
+
+    disconnected_polls = 0
+    for attempt in range(1, 10):
+        dps = list_dp_connectors()
+        if not any(d["status"] == "connected" for d in dps):
+            disconnected_polls += 1
+            if disconnected_polls >= 3:
+                log("DP cable disconnected during suspend; skipping restore")
+                STATE_FILE.unlink(missing_ok=True)
+                return 0
+            time.sleep(1.0)
+            continue
+
+        disconnected_polls = 0
+        try:
+            rc, out, err = run_as_user_python(
+                str(saved["user"]), str(saved["bus"]), USER_RESTORE_PY, saved
+            )
+        except Exception as exc:
+            log(f"restore attempt {attempt} error: {exc}")
+            time.sleep(1.0)
+            continue
+
+        if rc == 0:
+            try:
+                res = json.loads(out)
+            except json.JSONDecodeError:
+                res = {"status": "error", "raw": out}
+            st = res.get("status")
+            if st in ("restored", "already_active"):
+                log(f"restore finished ({st}): {res.get('externals', '')}")
+                STATE_FILE.unlink(missing_ok=True)
+                return 0
+            log(f"restore attempt {attempt}: {res.get('reason', st)}")
+        else:
+            log(f"restore attempt {attempt} failed: {err or out}")
+
+        time.sleep(1.0)
+
+    log("restore timed out after retries; clearing state")
+    STATE_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def cmd_status() -> int:
+    dps = list_dp_connectors()
+    for d in dps:
+        print(f"{d['connector']}: status={d['status']} enabled={d['enabled']} dpms={d['dpms']}")
+    print(f"suspend_state_file: {'present' if STATE_FILE.exists() else 'absent'}")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: tb-dp-ctl {disable|restore|status}", file=sys.stderr)
+        return 2
+    cmd = sys.argv[1]
+    if cmd == "disable":
+        return cmd_disable()
+    if cmd == "restore":
+        return cmd_restore()
+    if cmd == "status":
+        return cmd_status()
+    print(f"Unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

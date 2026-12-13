@@ -1,0 +1,2 @@
+# TB710FU UFS 存储调优：非旋转闪存切 none 调度器 + 256KB 预读（默认 2MB 对随机读放大严重）
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="256"

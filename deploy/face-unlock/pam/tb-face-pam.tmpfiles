@@ -1,0 +1,2 @@
+d /run/tb-face-unlock 0711 root root -
+d /run/tb-face-unlock/uid-1000 0700 alarm alarm -

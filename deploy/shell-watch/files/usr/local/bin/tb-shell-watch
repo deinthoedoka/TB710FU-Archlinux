@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+# TB710FU: gnome-shell 崩溃取证监视（2026-11-19）
+#
+# 背景
+# ----
+# 2026-11-19 12:29:26 gnome-shell(PID 4541) 收到 SIGSEGV，会话结束回到 GDM。
+# core 显示崩溃点是从 libglib 的主循环里 blr 到 0x28364 —— 那是
+# pipewire_loop_source_prepare 在 libshell-51.so 里的“链接期偏移”，不是
+# 运行期地址。继续查发现：进程里 libshell 的可写段（.data/.data.rel.ro，
+# 4 页、240 条 R_AARCH64_RELATIVE）与磁盘文件逐字节相同，等于动态重定位
+# 全丢了；而同一 core 里 libglib/libmutter/libgjs 的 .data 都正常。
+# 内核侧无 swap、无回收（pswpin/pswpout/pgscan 全 0），所以先按用户态
+# 页面操作（madvise(MADV_DONTNEED) / munmap / mmap(MAP_FIXED) / mremap）取证。
+#
+# 本守护做两件事，都只读、不改系统状态：
+#   1. 重定位金丝雀：每 10 秒读一次运行中 gnome-shell 的 /proc/<pid>/mem，
+#      a) 检查 libshell 的 GSourceFuncs 三槽（prepare/dispatch/finalize）
+#         是否仍指向库的代码段；
+#      b) 把 libshell 的可写段和磁盘文件比对，整段一模一样就是复发了；
+#      c) 通用检查：每个 .so 的 rw-p 映射首页里“像指针”的 qword 数量
+#         相对基线骤降（>=8 掉到 <=1/4）也报警。
+#      命中就把现场（maps、段内容、时间戳）落到 /var/lib/tb-shell-watch/。
+#   2. 探针日志对账：libtb-shell-trace.so（LD_PRELOAD 进 shell）把
+#      madvise/munmap/mmap(MAP_FIXED)/mremap 写到 stderr，journald 归类在
+#      shell 的 _PID 下；本守护在 pid 出现/消失时打标记，方便和报警对齐时间。
+#
+# 用法：
+#   tb-shell-watch            常驻（systemd 服务）
+#   tb-shell-watch --check    只跑一轮并把结果打出来，退出码 0=正常
+import os
+import signal
+import sys
+import time
+
+TARGET_UID = 1000
+SCAN_INTERVAL = 1.0
+CHECK_INTERVAL = 10.0
+TABLE_INTERVAL = 1.0
+LIBSHELL = "/usr/lib/gnome-shell/libshell-51.so"
+# libshell .data 在文件偏移 0x300000；GSourceFuncs 在段内 +0x60
+LIBSHELL_DATA_OFF = 0x300000
+LIBSHELL_TABLE_OFF = 0x60
+# 可写段的文件偏移范围（用于“整段退回原始文件内容”的比对）
+LIBSHELL_RW_OFF = 0x2FD000
+LIBSHELL_RW_LEN = 0x4000
+STATE_DIR = "/var/lib/tb-shell-watch"
+ALARM_COOLDOWN = 300  # 同一 pid 同一类报警 5 分钟内只落一次盘
+
+CANONICAL_LIMIT = 0xFFFF000000000000  # 本机库/栈都在 0xffff....，堆在 0xaaab....
+
+
+def log(msg):
+    print("[shell-watch] %s" % msg, flush=True)
+
+
+def read_maps(pid):
+    out = []
+    with open("/proc/%d/maps" % pid, "r") as f:
+        for line in f:
+            parts = line.split(None, 5)
+            if len(parts) < 5:
+                continue
+            rng = parts[0].split("-")
+            if len(rng) != 2:
+                continue
+            path = parts[5].strip() if len(parts) > 5 else ""
+            out.append({
+                "start": int(rng[0], 16),
+                "end": int(rng[1], 16),
+                "perms": parts[1],
+                "offset": int(parts[2], 16),
+                "path": path,
+            })
+    return out
+
+
+def read_mem(fd, addr, size):
+    return os.pread(fd, size, addr)
+
+
+def u64(data, off=0):
+    return int.from_bytes(data[off:off + 8], "little")
+
+
+def count_canonical(data):
+    n = 0
+    for i in range(0, len(data) - 7, 8):
+        if u64(data, i) >= CANONICAL_LIMIT:
+            n += 1
+    return n
+
+
+def find_shell_pids():
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            if os.stat("/proc/%d" % pid).st_uid != TARGET_UID:
+                continue
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() != "gnome-shell":
+                    continue
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmd = f.read().replace(b"\0", b" ")
+            if b"--mode=user" not in cmd:
+                continue
+        except OSError:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def pid_is_shell(pid):
+    """廉价判断已跟踪的 pid 是否还是那个 gnome-shell（避免每秒全扫 /proc）。"""
+    try:
+        with open("/proc/%d/comm" % pid) as f:
+            return f.read().strip() == "gnome-shell"
+    except OSError:
+        return False
+
+
+class Tracker:
+    def __init__(self, pid):
+        self.pid = pid
+        self.last_check = 0.0
+        self.alarms = {}
+        self.baseline = {}          # (path, offset) -> canonical count
+        self.maps_sig = None        # .so 映射布局签名
+        self.libshell_file = None   # (size, mtime) 基线
+        self.libshell_rw = None     # 文件里可写段的字节基线
+        self.last_ok = 0.0          # 最后一次“深查正常”的 monotonic 时间
+        self.last_table = 0.0       # 最后一次 1s 表采样的时间
+        self.tbl = None             # (表地址, 代码段区间) 缓存，供 1s 采样用
+        self.status = ""            # 最近一轮检查的细节（--check 打印用）
+        self._errors = {}           # 异常日志限流
+
+    # ---- 工具 ----
+    def lib_maps(self, maps):
+        return [m for m in maps if ".so" in m["path"]]
+
+    def alarm(self, kind, text, extra=None, maps=None):
+        now = time.time()
+        if now - self.alarms.get(kind, 0) < ALARM_COOLDOWN:
+            return
+        self.alarms[kind] = now
+        log("ALARM[%s] pid=%d %s" % (kind, self.pid, text))
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            d = os.path.join(STATE_DIR, "%s-pid%d-%s" % (stamp, self.pid, kind))
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "report.txt"), "w") as f:
+                f.write(text + "\n\n")
+                if extra:
+                    f.write(extra + "\n")
+            ms = maps if maps is not None else read_maps(self.pid)
+            with open(os.path.join(d, "maps.txt"), "w") as f:
+                for m in ms:
+                    f.write("%016x-%016x %s %08x %s\n" % (
+                        m["start"], m["end"], m["perms"], m["offset"], m["path"]))
+            log("现场已保存到 %s" % d)
+        except OSError as e:
+            log("保存现场失败: %s" % e)
+
+    # ---- libshell 专项 ----
+    def check_libshell(self, fd, maps):
+        libs = [m for m in maps if LIBSHELL in m["path"]]
+        if not libs:
+            return None
+        base = min(m["start"] for m in libs if m["offset"] == 0)
+        text = [(m["start"], m["end"]) for m in libs if "x" in m["perms"]]
+        data = next((m for m in libs if m["offset"] == LIBSHELL_DATA_OFF), None)
+        if data is None:
+            return "libshell 没有 .data 映射（布局异常）"
+
+        raw = read_mem(fd, data["start"] + LIBSHELL_TABLE_OFF, 32)
+        self.tbl = (data["start"] + LIBSHELL_TABLE_OFF, text)
+        bad = self._slot_bad(raw, text)
+        if bad:
+            self.alarm("libshell-unrelocated",
+                       "libshell GSourceFuncs 槽位不再是运行期地址（base=0x%x, text=%s）: %s"
+                       % (base, ["0x%x-0x%x" % t for t in text], ", ".join(bad)),
+                       extra="table@0x%x raw=%s" % (data["start"] + LIBSHELL_TABLE_OFF, raw.hex()),
+                       maps=maps)
+            return "libshell GSourceFuncs 未重定位"
+
+        self.status = "libshell GSourceFuncs 表正常"
+
+        # 整段和磁盘文件比对：一模一样 = 私有副本丢了
+        try:
+            st = os.stat(LIBSHELL)
+            sig = (st.st_size, int(st.st_mtime))
+            if self.libshell_file != sig:
+                with open(LIBSHELL, "rb") as f:
+                    f.seek(LIBSHELL_RW_OFF)
+                    raw_file = f.read(LIBSHELL_RW_LEN)
+                # 文件在段尾之后是节头表等未映射数据；加载器对超出段 filesz
+                # 的部分补零，所以基线也要补零，才能整段和内存比对。
+                if len(raw_file) < LIBSHELL_RW_LEN:
+                    raw_file += b"\x00" * (LIBSHELL_RW_LEN - len(raw_file))
+                self.libshell_rw = raw_file
+                self.libshell_file = sig
+                log("libshell 基线已更新 size=%d mtime=%d" % sig)
+        except OSError as e:
+            return "读 libshell 文件失败: %s" % e
+
+        if self.libshell_rw:
+            buf = bytearray(len(self.libshell_rw))
+            got = bytearray(len(self.libshell_rw))
+            for m in libs:
+                # 只读可读映射：中间那段 ---p（PROT_NONE 的 guard）的文件
+                # 偏移区间和要看的窗口有重叠，内核对它的 pread 返回 EIO。
+                # 之前没有这层过滤，一次 EIO 把 libshell 和通用两项检查
+                # 全部打断（异常被 tick() 吞掉），守护看起来“正常”其实从
+                # 未真正比对过。
+                if "r" not in m["perms"]:
+                    continue
+                size = m["end"] - m["start"]
+                lo = max(m["offset"], LIBSHELL_RW_OFF)
+                hi = min(m["offset"] + size, LIBSHELL_RW_OFF + LIBSHELL_RW_LEN)
+                if lo >= hi:
+                    continue
+                try:
+                    chunk = read_mem(fd, m["start"] + (lo - m["offset"]), hi - lo)
+                except OSError as e:
+                    log("读 %s+0x%x 失败: %s" % (m["path"], m["offset"], e))
+                    continue
+                pos = lo - LIBSHELL_RW_OFF
+                buf[pos:pos + len(chunk)] = chunk
+                got[pos:pos + len(chunk)] = b"\x01" * len(chunk)
+            if all(got):
+                diff = sum(1 for a, b in zip(buf, self.libshell_rw) if a != b)
+                self.status = "libshell 可写段 %d 字节已比对，差异 %d 字节" % (
+                    len(buf), diff)
+                if diff == 0:
+                    self.alarm("libshell-pristine",
+                               "libshell 可写段与磁盘文件逐字节相同（重定位丢失，崩溃前兆）",
+                               extra="segment_len=%d" % len(buf), maps=maps)
+                    return "libshell 可写段退回原始文件内容"
+            else:
+                self.status = "libshell 可写段只覆盖 %d/%d 字节" % (
+                    sum(got), len(got))
+        return None
+
+    @staticmethod
+    def _slot_bad(raw, text):
+        if len(raw) < 32:
+            return []
+        vals = [u64(raw, 0), u64(raw, 8), u64(raw, 16), u64(raw, 24)]
+        bad = []
+        for name, val in (("prepare", vals[0]), ("dispatch", vals[2]),
+                          ("finalize", vals[3])):
+            if val == 0:
+                continue
+            if not any(lo <= val < hi for lo, hi in text):
+                bad.append("%s=0x%x" % (name, val))
+        return bad
+
+    def check_table_only(self, fd):
+        """1 秒一次的廉价采样：只读 GSourceFuncs 的 32 字节，用缓存地址。
+
+        崩溃是“表坏掉 → 主循环下一次 prepare 立即跳飞”，两者间隔通常
+        只有毫秒到几秒（空闲时最多等到下一个 5s 定时器）。10s 深查太粗，
+        这个 1s 采样是唯一有机会在崩溃前抓到“坏掉但还没跳飞”的手段。
+        """
+        if not self.tbl:
+            return None
+        addr, text = self.tbl
+        try:
+            raw = read_mem(fd, addr, 32)
+        except OSError:
+            return None
+        bad = self._slot_bad(raw, text)
+        if bad:
+            self.alarm("libshell-unrelocated",
+                       "libshell GSourceFuncs 槽位不再是运行期地址: %s" % ", ".join(bad),
+                       extra="table@0x%x raw=%s" % (addr, raw.hex()))
+            return "libshell GSourceFuncs 未重定位"
+        self.status = "libshell 表正常（%.0fs 采样）" % TABLE_INTERVAL
+        return None
+
+    # ---- 通用：每个 .so 的 rw-p 首页指针数 ----
+    def check_generic(self, fd, maps):
+        problems = []
+        for m in self.lib_maps(maps):
+            if "w" not in m["perms"] or m["offset"] % 4096:
+                continue
+            key = (m["path"], m["offset"])
+            here = (m["start"], m["end"], m["perms"])
+            was = self.maps_sig.get(key) if self.maps_sig is not None else None
+            if was is not None and was != here:
+                self.alarm("maps-changed",
+                           "%s+0x%x 映射变了: %s -> %s" % (key[0], key[1], was, here),
+                           maps=maps)
+            if self.maps_sig is None or key not in self.maps_sig:
+                # 新出现的库（运行时 dlopen 的模块等）只登记，不算异常
+                if self.maps_sig is None:
+                    self.maps_sig = {}
+                self.maps_sig[key] = here
+            if m["path"].startswith("/memfd") or m["path"].startswith("["):
+                continue
+            try:
+                sample = read_mem(fd, m["start"], 4096)
+            except OSError:
+                continue
+            if len(sample) < 512:
+                continue
+            n = count_canonical(sample)
+            base = self.baseline.get(key)
+            if base is None:
+                self.baseline[key] = n
+            elif base >= 8 and n <= base // 4:
+                problems.append("%s+0x%x 指针数 %d -> %d" % (m["path"], m["offset"], base, n))
+        for p in problems:
+            self.alarm("reloc-loss", "可写段指针数骤降: " + p, maps=maps)
+        return problems
+
+    # ---- 一轮检查 ----
+    def tick(self, now):
+        deep = now - self.last_check >= CHECK_INTERVAL
+        if not deep and now - self.last_table < TABLE_INTERVAL:
+            return []
+        self.last_table = now
+        # 还没有表地址缓存时先做一轮深查，把地址和代码段范围取回来
+        if not deep and self.tbl is None:
+            deep = True
+        if deep:
+            self.last_check = now
+
+        try:
+            maps = read_maps(self.pid) if deep else None
+        except OSError:
+            return []
+        try:
+            fd = os.open("/proc/%d/mem" % self.pid, os.O_RDONLY)
+        except OSError as e:
+            self._log_error("mem", e)
+            return []
+        out = []
+        try:
+            if deep:
+                # 两项检查各自兜异常：libshell 读取失败不能连带跳过通用检查
+                try:
+                    r = self.check_libshell(fd, maps)
+                    if r:
+                        out.append(r)
+                except OSError as e:
+                    self._log_error("libshell", e)
+                try:
+                    out.extend(self.check_generic(fd, maps))
+                except OSError as e:
+                    self._log_error("generic", e)
+            else:
+                try:
+                    r = self.check_table_only(fd)
+                    if r:
+                        out.append(r)
+                except OSError as e:
+                    self._log_error("table", e)
+        finally:
+            os.close(fd)
+        if not out:
+            self.last_ok = now
+        return out
+
+    def _log_error(self, what, e):
+        now = time.time()
+        if now - self._errors.get(what, 0) < 60:
+            return
+        self._errors[what] = now
+        log("深查异常[%s] pid=%d: %s" % (what, self.pid, e))
+
+
+def check_once():
+    pids = find_shell_pids()
+    if not pids:
+        log("没有找到 --mode=user 的 gnome-shell")
+        return 1
+    rc = 0
+    for pid in pids:
+        t = Tracker(pid)
+        res = t.tick(time.monotonic())
+        log("pid=%d 检查结果: %s（%s）" % (pid, res or "正常", t.status or "无细节"))
+        if res:
+            rc = 2
+    return rc
+
+
+def main():
+    if "--check" in sys.argv:
+        return check_once()
+    log("启动；扫描 uid=%d 的 gnome-shell（每 %.0fs 采样 GSourceFuncs 表，每 %.0fs 深查可写段）"
+        % (TARGET_UID, TABLE_INTERVAL, CHECK_INTERVAL))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    trackers = {}
+
+    def on_term(signum, frame):
+        log("收到信号 %d，退出" % signum)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    while True:
+        now = time.monotonic()
+        need_scan = False
+        for pid in list(trackers):
+            if not pid_is_shell(pid):
+                t = trackers.pop(pid)
+                ago = time.monotonic() - t.last_ok
+                log("gnome-shell pid=%d 消失（崩溃 / 注销 / 重启）；"
+                    "最后一次深查正常在 %.1fs 前" % (pid, ago))
+                need_scan = True
+        if not trackers or need_scan:
+            for pid in find_shell_pids():
+                if pid not in trackers:
+                    trackers[pid] = Tracker(pid)
+                    log("开始跟踪 gnome-shell pid=%d" % pid)
+                    if not trackers[pid].libshell_file:
+                        log("libshell 基线将在首轮深查时建立")
+        for tracker in trackers.values():
+            tracker.tick(now)
+        time.sleep(SCAN_INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

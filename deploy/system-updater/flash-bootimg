@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""TB710FU safe boot.img flasher & rollback helper.
+
+Safety guarantees:
+  1. Only writes to active /dev/disk/by-partlabel/boot_a or boot_b
+     (parsed from /proc/cmdline androidboot.slot_suffix=_a|_b).
+     Never touches persist, modemst, xbl, abl, tz, hyp, etc.
+  2. Validates ANDROID! magic header, image size <= partition size,
+     and SHA256 against companion .sha256 file before touching disk.
+  3. Backs up current active boot partition to /var/backups/tb710fu-update/
+     before flashing (keeps last 3 backups, never touches /boot/tbboot/).
+  4. Flushes block cache (BLKFLSBUF) and reads back the exact written bytes
+     to verify SHA256 on disk; automatically restores backup if mismatch!
+  5. Writes /run/tb-updater-reboot-required on successful flash/rollback.
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ANDROID_BOOT_MAGIC = b"ANDROID!"
+BLKGETSIZE64 = 0x80081272
+BLKFLSBUF = 0x1261
+CHUNK_SIZE = 1024 * 1024  # 1 MiB
+BACKUP_DIR = Path("/var/backups/tb710fu-update")
+REBOOT_MARKER = Path("/run/tb-updater-reboot-required")
+MAX_BACKUPS = 3
+
+
+def sha256_file(path: Path, max_bytes: int | None = None) -> str:
+    h = hashlib.sha256()
+    remaining = max_bytes
+    with open(path, "rb") as f:
+        while True:
+            to_read = CHUNK_SIZE if remaining is None else min(CHUNK_SIZE, remaining)
+            if to_read <= 0:
+                break
+            chunk = f.read(to_read)
+            if not chunk:
+                break
+            h.update(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+    return h.hexdigest()
+
+
+def parse_sha256_file(path: Path) -> str:
+    text = path.read_text(encoding="utf-8").strip()
+    m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+    if not m:
+        raise ValueError(f"无法从 {path} 解析有效的 SHA256 校验和")
+    return m.group(1).lower()
+
+
+def detect_active_slot() -> str:
+    cmdline = Path("/proc/cmdline").read_text(encoding="utf-8")
+    m = re.search(r"\bandroidboot\.slot_suffix=(_[ab])\b", cmdline)
+    if not m:
+        raise RuntimeError("无法从 /proc/cmdline 检测 androidboot.slot_suffix (_a/_b)，拒绝盲写分区")
+    return m.group(1)
+
+
+def resolve_target_device(slot: str, override_target: str | None = None) -> tuple[Path, int, bool]:
+    """Return (target_path, max_size_bytes, is_block_device)."""
+    if override_target:
+        # Only allowed for automated testing against regular files, never arbitrary block devices
+        p = Path(override_target)
+        if not p.is_file():
+            raise RuntimeError("--target-file 仅允许用于测试普通镜像文件，不允许指定块设备")
+        return p, p.stat().st_size, False
+
+    if slot not in ("_a", "_b"):
+        raise RuntimeError(f"非法启动槽位: {slot}")
+
+    partlabel = Path(f"/dev/disk/by-partlabel/boot{slot}")
+    if not partlabel.exists():
+        raise RuntimeError(f"未找到活动槽位分区: {partlabel}")
+
+    real_dev = partlabel.resolve()
+    if not str(real_dev).startswith("/dev/"):
+        raise RuntimeError(f"异常设备路径: {real_dev}")
+
+    import struct
+    with open(real_dev, "rb") as f:
+        buf = fcntl.ioctl(f.fileno(), BLKGETSIZE64, b"\x00" * 8)
+        part_size = struct.unpack("<Q", buf)[0]
+    if part_size <= 0 or part_size > 256 * 1024 * 1024:
+        raise RuntimeError(f"分区大小异常 ({part_size} bytes)，中止刷写")
+    return real_dev, part_size, True
+
+
+def flush_block_cache(dev_path: Path, is_block: bool) -> None:
+    if not is_block:
+        return
+    try:
+        with open(dev_path, "rb") as f:
+            fcntl.ioctl(f.fileno(), BLKFLSBUF)
+    except OSError:
+        pass
+
+
+def validate_boot_image(img_path: Path, expected_sha256: str, max_size: int) -> int:
+    if not img_path.is_file():
+        raise FileNotFoundError(f"镜像文件不存在: {img_path}")
+    size = img_path.stat().st_size
+    if size < 4096:
+        raise ValueError(f"boot.img 文件过小 ({size} bytes)")
+    if size > max_size:
+        raise ValueError(f"boot.img 大小 ({size} bytes) 超出目标分区容量 ({max_size} bytes)")
+    with open(img_path, "rb") as f:
+        magic = f.read(len(ANDROID_BOOT_MAGIC))
+    if magic != ANDROID_BOOT_MAGIC:
+        raise ValueError(f"boot.img 魔数校验失败 (期望 ANDROID!，实际 {magic!r})，拒绝刷写")
+    actual_sha = sha256_file(img_path)
+    if actual_sha != expected_sha256.lower():
+        raise ValueError(
+            f"boot.img SHA256 校验失败!\n  期望: {expected_sha256}\n  实际: {actual_sha}"
+        )
+    return size
+
+
+def backup_partition(dev_path: Path, size: int, slot: str, backup_dir: Path) -> tuple[Path, str]:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak_img = backup_dir / f"boot{slot}-{ts}.img"
+    bak_sha_file = backup_dir / f"boot{slot}-{ts}.img.sha256"
+
+    h = hashlib.sha256()
+    remaining = size
+    with open(dev_path, "rb") as src, open(bak_img, "wb") as dst:
+        while remaining > 0:
+            chunk = src.read(min(CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            dst.write(chunk)
+            h.update(chunk)
+            remaining -= len(chunk)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+    if remaining != 0:
+        raise RuntimeError(f"备份分区不完整，剩余 {remaining} bytes 未读取")
+
+    digest = h.hexdigest()
+    bak_sha_file.write_text(f"{digest}  {bak_img.name}\n", encoding="utf-8")
+
+    # Record latest backup metadata
+    meta = {
+        "slot": slot,
+        "backup_path": str(bak_img),
+        "sha256": digest,
+        "size": size,
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    (backup_dir / "latest-backup.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+    # Prune old backups (keep newest MAX_BACKUPS)
+    existing = sorted(backup_dir.glob("boot_*.img"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in existing[MAX_BACKUPS:]:
+        old.unlink(missing_ok=True)
+        Path(str(old) + ".sha256").unlink(missing_ok=True)
+
+    return bak_img, digest
+
+
+def write_image_to_device(img_path: Path, dev_path: Path, is_block: bool) -> int:
+    written = 0
+    mode = "r+b"
+    with open(img_path, "rb") as src, open(dev_path, mode, buffering=0) as dst:
+        while True:
+            chunk = src.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                n = dst.write(view)
+                view = view[n:]
+                written += n
+        os.fsync(dst.fileno())
+    flush_block_cache(dev_path, is_block)
+    return written
+
+
+def write_reboot_marker(slot: str, old_sha: str, new_sha: str, pkg_ver: str, action: str) -> None:
+    REBOOT_MARKER.parent.mkdir(parents=True, exist_ok=True)
+    info = {
+        "action": action,
+        "slot": slot,
+        "old_sha256": old_sha,
+        "new_sha256": new_sha,
+        "version": pkg_ver,
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    REBOOT_MARKER.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def cmd_flash(args: argparse.Namespace) -> int:
+    img_path = Path(args.image)
+    sha_path = Path(args.sha256) if args.sha256 else Path(str(img_path) + ".sha256")
+    backup_dir = Path(args.backup_dir)
+
+    if not sha_path.is_file():
+        print(f"[ERROR] 缺少必填 SHA256 校验文件: {sha_path}", file=sys.stderr)
+        return 2
+
+    expected_sha = parse_sha256_file(sha_path)
+    slot = args.slot or detect_active_slot()
+    dev_path, part_size, is_block = resolve_target_device(slot, args.target_file)
+
+    print(f"[boot-flash] 目标槽位: boot{slot} ({dev_path}, 容量 {part_size // (1024 * 1024)} MiB)")
+    print(f"[boot-flash] 校验待刷写镜像: {img_path}")
+    img_size = validate_boot_image(img_path, expected_sha, part_size)
+    print(f"[boot-flash] 镜像合法 (ANDROID! 魔数通过, {img_size} bytes, SHA256={expected_sha[:16]}...)")
+
+    # Skip flashing if partition already matches exact SHA256
+    flush_block_cache(dev_path, is_block)
+    current_sha = sha256_file(dev_path, max_bytes=img_size)
+    if current_sha == expected_sha and not args.force:
+        print(f"[boot-flash] 当前 boot{slot} 与目标镜像 SHA256 一致，无需重复刷写。")
+        return 0
+
+    print(f"[boot-flash] 正在备份当前 boot{slot} 到 {backup_dir} ...")
+    bak_path, bak_sha = backup_partition(dev_path, part_size, slot, backup_dir)
+    print(f"[boot-flash] 备份完成: {bak_path.name} (SHA256={bak_sha[:16]}...)")
+
+    print(f"[boot-flash] 正在写入 {img_size} bytes 到 boot{slot} ...")
+    written = write_image_to_device(img_path, dev_path, is_block)
+    if written != img_size:
+        print(f"[ERROR] 写入字节数不匹配 ({written} != {img_size})，启动自动回滚！", file=sys.stderr)
+        write_image_to_device(bak_path, dev_path, is_block)
+        return 3
+
+    print(f"[boot-flash] 正在回读复验 boot{slot} SHA256 ...")
+    readback_sha = sha256_file(dev_path, max_bytes=img_size)
+    if readback_sha != expected_sha:
+        print(
+            f"[ERROR] 回读校验失败! 期望 {expected_sha}，实测 {readback_sha}，立即自动恢复备份！",
+            file=sys.stderr,
+        )
+        write_image_to_device(bak_path, dev_path, is_block)
+        restored_sha = sha256_file(dev_path, max_bytes=part_size)
+        if restored_sha == bak_sha:
+            print("[boot-flash] 已安全回滚至刷写前备份。", file=sys.stderr)
+        else:
+            print("[CRITICAL] 回滚后校验异常，请立即使用 /boot/tbboot 救援镜像检查！", file=sys.stderr)
+        return 4
+
+    print(f"[boot-flash] 回读校验通过 (SHA256={readback_sha[:16]}...)！")
+    if not args.no_reboot_marker:
+        write_reboot_marker(slot, current_sha, readback_sha, args.version or "unknown", "flash")
+    print("[boot-flash] 完成！请重启平板以启用新内核/引导镜像。")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    backup_dir = Path(args.backup_dir)
+    meta_file = backup_dir / "latest-backup.json"
+    if not meta_file.is_file():
+        print("[ERROR] 未找到可回滚的 boot.img 自动备份记录", file=sys.stderr)
+        return 2
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    bak_path = Path(meta["backup_path"])
+    expected_sha = meta["sha256"].lower()
+    slot = args.slot or detect_active_slot()
+    dev_path, part_size, is_block = resolve_target_device(slot, args.target_file)
+
+    print(f"[boot-rollback] 准备从备份恢复 boot{slot}: {bak_path.name}")
+    bak_size = validate_boot_image(bak_path, expected_sha, part_size)
+    current_sha = sha256_file(dev_path, max_bytes=bak_size)
+
+    print(f"[boot-rollback] 正在写回 {bak_size} bytes ...")
+    write_image_to_device(bak_path, dev_path, is_block)
+    readback_sha = sha256_file(dev_path, max_bytes=bak_size)
+    if readback_sha != expected_sha:
+        print(
+            f"[ERROR] 回滚回读校验失败! 期望 {expected_sha}，实测 {readback_sha}",
+            file=sys.stderr,
+        )
+        return 4
+
+    print(f"[boot-rollback] 回滚成功并校验通过 (SHA256={readback_sha[:16]}...)！")
+    if not args.no_reboot_marker:
+        write_reboot_marker(slot, current_sha, readback_sha, f"rollback:{bak_path.name}", "rollback")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TB710FU safe boot.img flasher & rollback helper")
+    parser.add_argument("--backup-dir", default=str(BACKUP_DIR), help="Backup directory")
+    parser.add_argument("--slot", choices=["_a", "_b"], help="Override active slot (testing only)")
+    parser.add_argument("--target-file", help="Target regular file instead of block device (testing only)")
+    parser.add_argument("--no-reboot-marker", action="store_true", help="Do not touch /run/tb-updater-reboot-required")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_flash = sub.add_parser("flash", help="Validate, backup, flash, and readback-verify boot.img")
+    p_flash.add_argument("image", help="Path to boot.img")
+    p_flash.add_argument("--sha256", help="Path to companion .sha256 file (default: <image>.sha256)")
+    p_flash.add_argument("--version", default="", help="Package version tag for reboot marker")
+    p_flash.add_argument("--force", action="store_true", help="Flash even if partition SHA256 matches")
+
+    sub.add_parser("rollback", help="Restore latest automatic boot.img backup")
+
+    args = parser.parse_args()
+    if os.geteuid() != 0 and not args.target_file:
+        print("[ERROR] 刷写 boot 分区需要 root 权限", file=sys.stderr)
+        return 1
+
+    try:
+        if args.cmd == "flash":
+            return cmd_flash(args)
+        if args.cmd == "rollback":
+            return cmd_rollback(args)
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

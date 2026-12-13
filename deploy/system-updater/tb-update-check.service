@@ -1,0 +1,7 @@
+[Unit]
+Description=TB710FU Background System Update Check
+After=graphical-session.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tb-update-notify

@@ -1,0 +1,8 @@
+--- a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb710fu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb710fu.dts
+@@ -1287,3 +1287,5 @@
+ &xo_board {
+ 	clock-frequency = <76800000>;
+ };
++
++#include "sm8650-lenovo-tb710fu-pogo-pen.dtsi"

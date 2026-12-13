@@ -1,0 +1,11 @@
+[Unit]
+Description=TB710FU charging state recorder (read-only diagnostics)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-charge-trace
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

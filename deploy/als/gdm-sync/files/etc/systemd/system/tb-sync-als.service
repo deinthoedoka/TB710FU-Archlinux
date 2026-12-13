@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync user ALS profile and ambient-enabled setting to GDM
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tb-sync-als

@@ -1,0 +1,5 @@
+747c9f98849d4fc947248a3b461d8bde5ccd4defb94f94327706270cdf55ffd1  files/boot/sm8650-lenovo-tb710fu.dtb
+0ba4acb92ef794e1b9ae14fd8f2508963b1e87319859298d828548db0c41588e  files/etc/polkit-1/rules.d/50-tb-power-suspend.rules
+7010b2a7849ce45292f7b69964aac86445ebff1a6c57124aa949f9d96e72ed8f  files/usr/local/bin/tb-cover-daemon
+7084b8d034b92ce04a2a38ef69259d63d370f5a41c5a92610356b22e3661b399  files/usr/local/bin/tb-gesture-wake
+65f63b7313746d00b0921e65c3410795849b92de3298034f5039f7c39a707c71  files/usr/local/bin/tb-power-key

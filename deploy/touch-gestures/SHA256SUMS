@@ -1,0 +1,4 @@
+94e7fd4fecae33e088024775a3e8b360bc6570b0e9e71d17e226f6e32acad70c  files/usr/share/glib-2.0/schemas/org.gnome.shell.extensions.tb-touch-gestures.gschema.xml
+1546d16a8771b7b7bf1efb5c3ce4bbc3f1af49dc3390394872db61c7e77a31ad  files/usr/share/gnome-shell/extensions/tb-touch-gestures@tb710fu.local/extension.js
+28aecad13dfae0532285e7ca2bfb24f723b4cb5ec843bd62abff976cd6f03af3  files/usr/share/gnome-shell/extensions/tb-touch-gestures@tb710fu.local/metadata.json
+0c22979d00127abd5afd0884920636bafd849a576dc955a9df3a3b3716e68d3d  files/usr/share/gnome-shell/extensions/tb-touch-gestures@tb710fu.local/stylesheet.css

@@ -1,0 +1,12 @@
+#!/bin/sh
+# TB710FU GNOME Settings wrapper: auto-load all installed libtb-settings-*.so
+# native plugins (face unlock, edge mistouch guard, etc.) via LD_PRELOAD.
+_tb_preload=""
+for _so in /usr/local/lib/libtb-settings-*.so; do
+    [ -r "$_so" ] || continue
+    _tb_preload="${_tb_preload:+${_tb_preload}:}${_so}"
+done
+if [ -n "$_tb_preload" ]; then
+    export LD_PRELOAD="${_tb_preload}${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+exec /usr/bin/gnome-control-center "$@"

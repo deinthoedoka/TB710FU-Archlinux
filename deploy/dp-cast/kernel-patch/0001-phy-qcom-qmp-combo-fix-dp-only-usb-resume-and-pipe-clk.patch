@@ -1,0 +1,34 @@
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c	2026-09-14 19:41:11.000000000 +0800
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c	2026-11-25 12:30:55.032179628 +0800
+@@ -3848,6 +3848,14 @@
+ 	unsigned int val;
+ 	int ret;
+ 
++	/*
++	 * In DP-only mode, USB3 PHY PCS is intentionally held in reset by
++	 * qmp_combo_com_init(). Skip USB3 SerDes/PCS init so dwc3 resume does
++	 * not time out waiting for PHYSTATUS or unbalance pipe_clk.
++	 */
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
++		return 0;
++
+ 	qmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+ 
+ 	/* Tx, Rx, and PCS configurations */
+@@ -3879,15 +3887,10 @@
+ 			PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
+ 		dev_err(qmp->dev, "phy initialization timed-out\n");
+-		goto err_disable_pipe_clk;
++		return ret;
+ 	}
+ 
+ 	return 0;
+-
+-err_disable_pipe_clk:
+-	clk_disable_unprepare(qmp->pipe_clk);
+-
+-	return ret;
+ }
+ 
+ static int qmp_combo_usb_power_off(struct phy *phy)

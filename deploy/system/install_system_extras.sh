@@ -1,6 +1,10 @@
 #!/bin/bash
 # Install the system-level fixes that came after the rootfs payload: modprobe quirks,
-# udev rules, the UFS runtime-PM unit, volume-key swap and the CJK font preference.
+# udev rules, the UFS runtime-PM unit and the CJK font preference.
+#
+# 2026-11-19: the volume-key swap is gone.  It turned out the DTS mapping already
+# matched the physical rocker, so swapping made the keys backwards; deploy/volume
+# removes it and owns the volume OSD.  Do not add it back here.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
@@ -21,20 +25,9 @@ dconf update
 
 echo "== units"
 install -Dm644 "$D/tb-ufs-pm.service" /etc/systemd/system/tb-ufs-pm.service
-install -Dm644 "$D/tb-volume-swap.service" /etc/systemd/system/tb-volume-swap.service
-
-if command -v cc >/dev/null 2>&1; then
-  cc -O2 -Wall -o /usr/local/sbin/tb-volume-swap "$D/tb-volume-swap.c"
-  chmod 0755 /usr/local/sbin/tb-volume-swap
-else
-  echo "!! cc not found - install gcc, then re-run this script for the volume-key swap"
-fi
 
 systemctl daemon-reload
 systemctl enable --now tb-ufs-pm.service
-if [ -x /usr/local/sbin/tb-volume-swap ]; then
-  systemctl enable --now tb-volume-swap.service
-fi
 udevadm control --reload || true
 fc-cache -f >/dev/null 2>&1 || true
 echo "done - the qcom_battmgr option applies on the next module load (or reboot)"

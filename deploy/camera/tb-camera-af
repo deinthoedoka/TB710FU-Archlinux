@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""
+tb-camera-af: Event-driven PipeWire Continuous + Tap-to-Focus daemon for Lenovo TB710FU.
+
+- Monitors PipeWire links via `pw-dump -m`. When any external client streams from
+  the rear OV13B10 camera (with GT9772B VCM actuator), opens GT9772B and passively
+  taps the PipeWire stream for contrast-detect AF.
+- Exposes a local Unix socket `$XDG_RUNTIME_DIR/tb-camera-af.sock` accepting:
+    FOCUS <nx> <ny>\n   -> triggers immediate ROI autofocus around normalized (nx, ny)
+                           replies: LOCKED <dac>\n | PREEMPTED\n | UNSUPPORTED\n | ERROR\n
+    STATUS\n            -> replies: ACTIVE <dac>\n | IDLE\n
+- Releases PipeWire tap and powers down VCM immediately when the last external client
+  disconnects (zero -EBUSY when switching cameras, zero idle power).
+"""
+
+import fcntl
+import glob
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst
+
+Gst.init(None)
+
+REAR_NODE_HINT = "cci_ac15000_i2c-bus_1_sensor_36"
+MY_APP_NAME = "tb-camera-af"
+
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+VCM_MIN = 0
+VCM_MAX = 1023
+
+FRAME_W = 640
+FRAME_H = 480
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] tb-camera-af: {msg}", flush=True)
+
+
+def find_vcm_subdev():
+    for path in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*/name")):
+        try:
+            if "gt9772b" in open(path, "r").read():
+                return "/dev/" + os.path.basename(os.path.dirname(path))
+        except OSError:
+            pass
+    return None
+
+
+def set_focus(fd, val):
+    val = max(VCM_MIN, min(VCM_MAX, int(val)))
+    buf = struct.pack("Ii", V4L2_CID_FOCUS_ABSOLUTE, val)
+    fcntl.ioctl(fd, VIDIOC_S_CTRL, buf)
+    return val
+
+
+def analyze_frame(data, roi=(0.5, 0.5, 0.25, 0.25), w=FRAME_W, h=FRAME_H):
+    """Return (normalized_brenner_sharpness, mean_luma, grid_12) on specified ROI (cx, cy, rx, ry)."""
+    mv = memoryview(data)
+    cx, cy, rx, ry = roi
+    x0 = max(2, min(w - 8, int((cx - rx) * w)))
+    x1 = max(x0 + 4, min(w - 4, int((cx + rx) * w)))
+    y0 = max(2, min(h - 8, int((cy - ry) * h)))
+    y1 = max(y0 + 4, min(h - 4, int((cy + ry) * h)))
+
+    # 2-pixel Brenner gradient: far more noise-resistant than 1-pixel diff on high-ISO frames
+    grad_sum = 0
+    luma_sum = 0
+    count = 0
+    for y in range(y0, y1, 2):
+        row = y * w
+        row2 = (y + 2) * w
+        for x in range(x0, x1, 2):
+            p = mv[row + x]
+            dx = p - mv[row + x + 2]
+            dy = p - mv[row2 + x]
+            grad_sum += dx * dx + dy * dy
+            luma_sum += p
+            count += 1
+    mean_luma = luma_sum / max(1, count)
+    raw_sharp = grad_sum / max(1, count)
+    norm_sharp = raw_sharp / max(24.0, mean_luma)
+
+    # 4x3 coarse luma grid over center 60% for scene-change detection
+    gx0, gx1 = w // 5, 4 * w // 5
+    gy0, gy1 = h // 5, 4 * h // 5
+    bw = (gx1 - gx0) // 4
+    bh = (gy1 - gy0) // 3
+    grid = []
+    for by in range(3):
+        sy0 = gy0 + by * bh
+        for bx in range(4):
+            sx0 = gx0 + bx * bw
+            s = 0
+            c = 0
+            for y in range(sy0, sy0 + bh, 12):
+                row = y * w
+                for x in range(sx0, sx0 + bw, 12):
+                    s += mv[row + x]
+                    c += 1
+            grid.append(s / max(1, c))
+    return norm_sharp, mean_luma, grid
+
+
+def grid_diff(g1, g2):
+    return sum(abs(a - b) for a, b in zip(g1, g2)) / len(g1)
+
+
+class AFWorker:
+    def __init__(self, target_node_name):
+        self.target_node_name = target_node_name
+        self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
+        self.pipe = None
+        self.pipe_lock = threading.Lock()
+        self.vcm_fd = None
+        self.current_dac = 320
+
+        # Tap-to-focus request state
+        self.req_lock = threading.Lock()
+        self.req_gen = 0
+        self.pending_req = None  # (gen, cx, cy, done_event, result_box)
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        self.wake_event.set()
+        with self.req_lock:
+            if self.pending_req is not None:
+                _, _, _, done_ev, res_box = self.pending_req
+                res_box["status"] = "UNSUPPORTED"
+                done_ev.set()
+                self.pending_req = None
+        with self.pipe_lock:
+            if self.pipe is not None:
+                try:
+                    self.pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+        self.thread.join(timeout=2.0)
+
+    def request_tap_focus(self, nx, ny, timeout=4.0):
+        if self.stop_event.is_set():
+            return "UNSUPPORTED"
+        cx = max(0.14, min(0.86, float(nx)))
+        cy = max(0.14, min(0.86, float(ny)))
+        done_ev = threading.Event()
+        res_box = {"status": "ERROR"}
+        with self.req_lock:
+            if self.pending_req is not None:
+                _, _, _, old_ev, old_box = self.pending_req
+                old_box["status"] = "PREEMPTED"
+                old_ev.set()
+            self.req_gen += 1
+            gen = self.req_gen
+            self.pending_req = (gen, cx, cy, done_ev, res_box)
+        self.wake_event.set()
+        if not done_ev.wait(timeout=timeout):
+            return "ERROR"
+        return res_box["status"]
+
+    def _is_preempted(self, gen):
+        if gen is None:
+            return self.pending_req is not None
+        return self.req_gen != gen
+
+    def _grab(self, sink, timeout_ns=500 * Gst.MSECOND):
+        if self.stop_event.is_set():
+            return None
+        sample = sink.emit("try-pull-sample", timeout_ns)
+        if not sample or self.stop_event.is_set():
+            return None
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return None
+        data = bytes(info.data)
+        buf.unmap(info)
+        return data
+
+    def _measure_at(self, sink, dac, roi, settle_s=0.090, gen=None):
+        if self.stop_event.is_set() or self._is_preempted(gen):
+            return None
+        prev_dac = self.current_dac
+        self.current_dac = set_focus(self.vcm_fd, dac)
+        # End-to-end latency from GT9772B VCM move through sensor/GPUISP/PipeWire
+        # is ~75-85ms; add 15ms extra mechanical settle for large jumps (>350 DAC).
+        wait_s = settle_s + (0.015 if abs(self.current_dac - prev_dac) > 350 else 0.0)
+        if self.stop_event.wait(wait_s):
+            return None
+        if self._is_preempted(gen):
+            return None
+        # Drain any stale frame queued in appsink before the new focus arrived
+        while sink.emit("try-pull-sample", 0) is not None:
+            if self.stop_event.is_set() or self._is_preempted(gen):
+                return None
+        f = self._grab(sink)
+        if f is None or self._is_preempted(gen):
+            return None
+        return analyze_frame(f, roi=roi)
+
+    @staticmethod
+    def _parabolic_peak(samples, best_dac):
+        """Refine peak DAC via quadratic interpolation using best_dac and its two neighbors."""
+        ordered = sorted(samples.items())
+        idx = next((i for i, (d, _) in enumerate(ordered) if d == best_dac), -1)
+        if idx <= 0 or idx >= len(ordered) - 1:
+            return best_dac
+        x1, y1 = ordered[idx - 1]
+        x2, y2 = ordered[idx]
+        x3, y3 = ordered[idx + 1]
+        # General 3-point parabola vertex formula (handles unequal spacing)
+        denom = (x1 - x2) * (x1 - x3) * (x2 - x3)
+        if abs(denom) < 1e-6:
+            return best_dac
+        A = (x3 * (y2 - y1) + x2 * (y1 - y3) + x1 * (y3 - y2)) / denom
+        B = (x3 * x3 * (y1 - y2) + x2 * x2 * (y3 - y1) + x1 * x1 * (y2 - y3)) / denom
+        if A >= -1e-9:
+            return best_dac
+        xv = -B / (2.0 * A)
+        xv = max(float(x1), min(float(x3), xv))
+        return max(VCM_MIN, min(VCM_MAX, int(round(xv))))
+
+    def _sweep(self, sink, roi=(0.5, 0.5, 0.25, 0.25), fast=False, gen=None):
+        t0 = time.monotonic()
+        coarse_pts = [100, 260, 420, 580, 740, 900]
+        if self.current_dac > 500:
+            coarse_pts = list(reversed(coarse_pts))
+        settle_s = 0.088 if fast else 0.095
+
+        samples = {}
+        best_dac = self.current_dac
+        best_score = -1.0
+
+        for dac in coarse_pts:
+            res = self._measure_at(sink, dac, roi, settle_s=settle_s, gen=gen)
+            if res is None:
+                return None
+            sc, _, _ = res
+            samples[dac] = sc
+            if sc > best_score:
+                best_score = sc
+                best_dac = dac
+
+        # Fine bracket around coarse peak: +/-70 first, then refine higher side by +/-35
+        for delta in (-70, 70):
+            dac = best_dac + delta
+            if VCM_MIN <= dac <= VCM_MAX and dac not in samples:
+                res = self._measure_at(sink, dac, roi, settle_s=settle_s, gen=gen)
+                if res is None:
+                    return None
+                sc, _, _ = res
+                samples[dac] = sc
+                if sc > best_score:
+                    best_score = sc
+                    best_dac = dac
+
+        for delta in (-35, 35):
+            dac = best_dac + delta
+            if VCM_MIN <= dac <= VCM_MAX and dac not in samples:
+                res = self._measure_at(sink, dac, roi, settle_s=settle_s, gen=gen)
+                if res is None:
+                    return None
+                sc, _, _ = res
+                samples[dac] = sc
+                if sc > best_score:
+                    best_score = sc
+                    best_dac = dac
+
+        peak_dac = self._parabolic_peak(samples, best_dac)
+        ref = self._measure_at(sink, peak_dac, roi, settle_s=settle_s, gen=gen)
+        if ref is None:
+            return None
+        dt = time.monotonic() - t0
+        tag = f"tap({roi[0]:.2f},{roi[1]:.2f})" if fast else "auto"
+        log(f"{tag} locked DAC={peak_dac} (raw={best_dac}) score={ref[0]:.2f} luma={ref[1]:.1f} ({dt:.2f}s)")
+        return peak_dac, ref[0], ref[1], ref[2]
+
+    def _open_tap(self):
+        pipe_str = (
+            f"pipewiresrc target-object={self.target_node_name} "
+            f"client-name={MY_APP_NAME} "
+            f'stream-properties="props,node.name={MY_APP_NAME},application.name={MY_APP_NAME}" '
+            f"! videoconvert ! videoscale "
+            f"! video/x-raw,format=GRAY8,width={FRAME_W},height={FRAME_H} "
+            f"! appsink name=sink drop=true max-buffers=1 sync=false"
+        )
+        pipe = Gst.parse_launch(pipe_str)
+        sink = pipe.get_by_name("sink")
+        with self.pipe_lock:
+            if self.stop_event.is_set():
+                pipe.set_state(Gst.State.NULL)
+                return None
+            self.pipe = pipe
+            pipe.set_state(Gst.State.PLAYING)
+        for _ in range(3):
+            if self._grab(sink, timeout_ns=1500 * Gst.MSECOND) is None:
+                self._close_tap()
+                return None
+        return sink
+
+    def _close_tap(self):
+        with self.pipe_lock:
+            if self.pipe is not None:
+                try:
+                    self.pipe.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+                self.pipe = None
+
+    def _drain_tap_requests(self, sink):
+        while not self.stop_event.is_set():
+            req = None
+            with self.req_lock:
+                if self.pending_req is not None:
+                    req = self.pending_req
+                    self.pending_req = None
+            if req is None:
+                return
+            gen, cx, cy, done_ev, res_box = req
+            tap_roi = (cx, cy, 0.14, 0.14)
+            res = self._sweep(sink, roi=tap_roi, fast=True, gen=gen)
+            if res is not None:
+                res_box["status"] = f"LOCKED {res[0]}"
+            else:
+                res_box["status"] = "PREEMPTED" if self.req_gen != gen else "ERROR"
+            done_ev.set()
+
+    def _run(self):
+        vcm_dev = find_vcm_subdev()
+        if not vcm_dev:
+            log("ERROR: gt9772b subdev not found")
+            return
+        try:
+            self.vcm_fd = os.open(vcm_dev, os.O_RDWR)
+            self.current_dac = set_focus(self.vcm_fd, 320)
+        except OSError as e:
+            log(f"ERROR: open {vcm_dev}: {e}")
+            if self.vcm_fd is not None:
+                try:
+                    os.close(self.vcm_fd)
+                except OSError:
+                    pass
+                self.vcm_fd = None
+            return
+
+        try:
+            # 1. Initial autofocus sweep on startup, then immediately release PipeWire tap
+            # so switching cameras never races with tb-camera-af holding ov13b10 open.
+            sink = self._open_tap()
+            if sink is not None:
+                self._sweep(sink, roi=(0.5, 0.5, 0.25, 0.25), fast=False, gen=None)
+                self._drain_tap_requests(sink)
+                self._close_tap()
+
+            # 2. Keep VCM powered at locked DAC; re-open PipeWire tap only on tap-to-focus.
+            while not self.stop_event.is_set():
+                self.wake_event.wait(1.0)
+                self.wake_event.clear()
+                if self.stop_event.is_set():
+                    break
+                with self.req_lock:
+                    has_req = self.pending_req is not None
+                if not has_req:
+                    continue
+                sink = self._open_tap()
+                if sink is None:
+                    with self.req_lock:
+                        if self.pending_req is not None:
+                            _, _, _, done_ev, res_box = self.pending_req
+                            res_box["status"] = "ERROR"
+                            done_ev.set()
+                            self.pending_req = None
+                    continue
+                self._drain_tap_requests(sink)
+                self._close_tap()
+        except Exception as e:
+            log(f"worker error: {e}")
+        finally:
+            with self.req_lock:
+                if self.pending_req is not None:
+                    _, _, _, done_ev, res_box = self.pending_req
+                    res_box["status"] = "UNSUPPORTED"
+                    done_ev.set()
+                    self.pending_req = None
+            with self.pipe_lock:
+                if self.pipe is not None:
+                    try:
+                        self.pipe.set_state(Gst.State.NULL)
+                    except Exception:
+                        pass
+                    self.pipe = None
+            if self.vcm_fd is not None:
+                try:
+                    self.current_dac = set_focus(self.vcm_fd, 0)
+                except OSError as e:
+                    log(f"WARNING: reset VCM focus to 0 failed: {e}")
+                try:
+                    os.close(self.vcm_fd)
+                except OSError:
+                    pass
+                self.vcm_fd = None
+            log("released camera & VCM powered down")
+
+
+class PipeWireAFMonitor:
+    def __init__(self):
+        self.rear_node_id = None
+        self.rear_node_name = None
+        self.my_node_ids = set()
+        self.links = {}
+        self.worker = None
+        self.worker_lock = threading.Lock()
+        self.running = True
+        self.proc = None
+        self.sock_path = os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+            "tb-camera-af.sock",
+        )
+        self.srv_sock = None
+
+    def _start_ipc_server(self):
+        try:
+            if os.path.exists(self.sock_path):
+                os.unlink(self.sock_path)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(8)
+        srv.settimeout(1.0)
+        self.srv_sock = srv
+        t = threading.Thread(target=self._ipc_loop, daemon=True)
+        t.start()
+        log(f"IPC socket listening at {self.sock_path}")
+
+    def _handle_client(self, conn):
+        try:
+            conn.settimeout(2.0)
+            raw = conn.recv(256).decode("utf-8", errors="ignore").strip()
+            if not raw:
+                return
+            parts = raw.split()
+            cmd = parts[0].upper()
+            with self.worker_lock:
+                w = self.worker
+            if cmd == "STATUS":
+                reply = f"ACTIVE {w.current_dac}\n" if w is not None else "IDLE\n"
+                conn.sendall(reply.encode("utf-8"))
+            elif cmd == "FOCUS" and len(parts) >= 3:
+                if w is None:
+                    conn.sendall(b"UNSUPPORTED\n")
+                else:
+                    nx = float(parts[1])
+                    ny = float(parts[2])
+                    res = w.request_tap_focus(nx, ny, timeout=4.0)
+                    conn.sendall((res + "\n").encode("utf-8"))
+            else:
+                conn.sendall(b"ERROR\n")
+        except Exception:
+            try:
+                conn.sendall(b"ERROR\n")
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _ipc_loop(self):
+        while self.running:
+            try:
+                conn, _ = self.srv_sock.accept()
+                threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def _ext_client_count(self):
+        if self.rear_node_id is None:
+            return 0
+        cnt = 0
+        for out_id, in_id in self.links.values():
+            if out_id == self.rear_node_id and in_id not in self.my_node_ids:
+                cnt += 1
+        return cnt
+
+    def _reconcile(self):
+        cnt = self._ext_client_count()
+        with self.worker_lock:
+            if cnt > 0 and self.worker is None and self.rear_node_name:
+                log(f"rear camera active ({cnt} ext client), starting CAF on {self.rear_node_name}")
+                self.worker = AFWorker(self.rear_node_name)
+                self.worker.start()
+            elif cnt == 0 and self.worker is not None:
+                log("rear camera idle, stopping CAF")
+                w = self.worker
+                self.worker = None
+                w.stop()
+
+    def _handle_batch(self, objs):
+        changed = False
+        for o in objs:
+            oid = o.get("id")
+            info = o.get("info")
+            otype = o.get("type")
+
+            if info is None:
+                if oid in self.links:
+                    del self.links[oid]
+                    changed = True
+                if oid in self.my_node_ids:
+                    self.my_node_ids.discard(oid)
+                if oid == self.rear_node_id:
+                    self.rear_node_id = None
+                    changed = True
+                continue
+
+            if otype == "PipeWire:Interface:Node":
+                props = info.get("props") or {}
+                nname = props.get("node.name", "")
+                aname = props.get("application.name", "")
+                if REAR_NODE_HINT in nname:
+                    if self.rear_node_id != oid:
+                        self.rear_node_id = oid
+                        self.rear_node_name = nname
+                        log(f"discovered rear camera node id={oid} ({nname})")
+                        changed = True
+                elif nname == MY_APP_NAME or aname == MY_APP_NAME:
+                    self.my_node_ids.add(oid)
+                    changed = True
+
+            elif otype == "PipeWire:Interface:Link":
+                out_id = info.get("output-node-id")
+                in_id = info.get("input-node-id")
+                if out_id is not None and in_id is not None:
+                    prev = self.links.get(oid)
+                    if prev != (out_id, in_id):
+                        self.links[oid] = (out_id, in_id)
+                        changed = True
+
+        if changed:
+            self._reconcile()
+
+    def run(self):
+        log("starting PipeWire monitor")
+        self._start_ipc_server()
+        while self.running:
+            self.rear_node_id = None
+            self.my_node_ids.clear()
+            self.links.clear()
+            try:
+                self.proc = subprocess.Popen(
+                    ["pw-dump", "-m"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                buf = []
+                for line in self.proc.stdout:
+                    if not self.running:
+                        break
+                    buf.append(line)
+                    if line == "]\n" or line == "]":
+                        txt = "".join(buf)
+                        buf = []
+                        try:
+                            objs = json.loads(txt)
+                            if isinstance(objs, list):
+                                self._handle_batch(objs)
+                        except json.JSONDecodeError:
+                            pass
+                self.proc.wait()
+            except Exception as e:
+                log(f"pw-dump error: {e}")
+            finally:
+                with self.worker_lock:
+                    if self.worker is not None:
+                        self.worker.stop()
+                        self.worker = None
+            if self.running:
+                time.sleep(2.0)
+
+    def shutdown(self, *_args):
+        self.running = False
+        if self.srv_sock is not None:
+            try:
+                self.srv_sock.close()
+            except Exception:
+                pass
+        try:
+            if os.path.exists(self.sock_path):
+                os.unlink(self.sock_path)
+        except OSError:
+            pass
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        with self.worker_lock:
+            if self.worker is not None:
+                self.worker.stop()
+                self.worker = None
+
+
+def main():
+    mon = PipeWireAFMonitor()
+    signal.signal(signal.SIGTERM, mon.shutdown)
+    signal.signal(signal.SIGINT, mon.shutdown)
+    mon.run()
+
+
+if __name__ == "__main__":
+    main()

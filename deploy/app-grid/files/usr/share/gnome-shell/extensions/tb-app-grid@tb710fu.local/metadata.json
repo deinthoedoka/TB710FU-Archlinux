@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-app-grid@tb710fu.local",
+  "name": "TB710FU App Grid Icon Size",
+  "description": "把 GNOME 应用列表（应用网格）的图标从 96 缩小到可配置尺寸（默认 72），尺寸写在 /etc/tb-app-grid-size。",
+  "shell-version": ["51"],
+  "version": 1
+}

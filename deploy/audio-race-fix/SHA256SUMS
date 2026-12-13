@@ -1,0 +1,2 @@
+a746491f786b2a190bbfbe3677a9f9c06d137ff907f092cd374b6531205a7cf4  files/etc/systemd/system/tb-adsp-audio-check.service
+63383ba7195e1d8315a668ac9f47f93d8430a1381b5c0253f7e86e274638fd63  files/usr/local/sbin/tb-audio-init

@@ -1,0 +1,40 @@
+--- a/drivers/gpu/drm/msm/dp/dp_display.c	2026-11-04 05:19:48.384898241 +0800
++++ b/drivers/gpu/drm/msm/dp/dp_display.c	2026-11-25 12:46:12.252192578 +0800
+@@ -1230,6 +1230,13 @@
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_display_host_phy_exit(dp);
+ 		msm_dp_aux_hpd_disable(dp->aux);
++	} else if (dp->phy_initialized) {
++		/*
++		 * For external DP kept plugged across system suspend, tear down
++		 * the combo PHY cleanly so resume re-initializes the DP AUX/PLL
++		 * block instead of leaving it powered off after s2idle.
++		 */
++		msm_dp_display_host_phy_exit(dp);
+ 	}
+ 	msm_dp_display_host_deinit(dp);
+ 
+@@ -1241,17 +1248,19 @@
+ 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
+ 
+ 	/*
+-	 * for eDP, host cotroller, HPD block and PHY are enabled here
++	 * for eDP, host controller, HPD block and PHY are enabled here
+ 	 * but with HPD irq disabled
+ 	 *
+-	 * for DP, only host controller is enabled here.
+-	 * HPD block is enabled at msm_dp_bridge_hpd_enable()
+-	 * PHY will be enabled at plugin handler later
++	 * for DP, host controller is enabled here; if a sink remained plugged
++	 * across system suspend, re-initialize the DP PHY so AUX and link
++	 * training succeed immediately on resume.
+ 	 */
+ 	msm_dp_display_host_init(dp);
+ 	if (dp->msm_dp_display.is_edp) {
+ 		msm_dp_aux_hpd_enable(dp->aux);
+ 		msm_dp_display_host_phy_init(dp);
++	} else if (dp->plugged) {
++		msm_dp_display_host_phy_init(dp);
+ 	}
+ 
+ 	enable_irq(dp->irq);

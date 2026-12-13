@@ -1,0 +1,11 @@
+// TB710FU: Allow the graphical desktop user (alarm) to trigger system suspend
+// from tb-power-key without a polkit prompt (including when an SSH session is
+// also open). Suspend inhibitors are still respected (suspend-ignore-inhibit is
+// intentionally not granted).
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions") &&
+        subject.user == "alarm") {
+        return polkit.Result.YES;
+    }
+});

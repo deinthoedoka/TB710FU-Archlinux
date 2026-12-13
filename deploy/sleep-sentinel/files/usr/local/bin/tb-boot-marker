@@ -1,0 +1,46 @@
+#!/bin/sh
+# TB710FU boot marker -- the boot side of the sleep-sentinel story.
+#
+# Runs once per boot (tb-boot-marker.service).  It appends to the same log as
+# tb-sleep-sentinel:
+#   * the last sleep record of the *previous* boot, with a verdict: a "pre"
+#     with no matching "post" means the machine never came back from suspend;
+#   * the bootloader's reset reason for this boot (tb-xbl-reason.py), which
+#     is the only surviving classification of how the SoC came up;
+#   * the previous boot's journal tail, which shows the last thing that was
+#     flushed to disk before it died.
+#
+# Best-effort by design: a failing journalctl or an unreadable /dev/mem must
+# not break boot.
+
+set -u
+
+LOG_DIR=/var/log/tb-sleep
+LOG=$LOG_DIR/sentinel.log
+
+mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
+
+MONO=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo '?')
+BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo '?')
+PREV=$(grep -a -E 'tag=(pre|post|test)' "$LOG" 2>/dev/null | tail -1)
+XBL=$(/usr/local/bin/tb-xbl-reason.py 2>/dev/null | tr '\n' ';')
+
+{
+    printf '\n=== BOOT %s mono=%s boot=%s\n' \
+        "$(date '+%F %T %z')" "${MONO:-?}" "${BOOT:-?}"
+    printf '    prev_sentinel| %s\n' "${PREV:-none}"
+    case "${PREV:-}" in
+        *tag=pre*)
+            printf '    verdict| previous suspend never returned (pre without post)\n'
+            ;;
+        *tag=post*)
+            printf '    verdict| previous suspend returned normally\n'
+            ;;
+    esac
+    printf '    bootloader| %s\n' "${XBL:-unavailable}"
+    printf '    prevboot_tail|\n'
+    journalctl -b -1 -n 25 --no-pager -o short-iso 2>/dev/null | sed 's/^/        /'
+} >>"$LOG" 2>/dev/null
+
+sync
+exit 0

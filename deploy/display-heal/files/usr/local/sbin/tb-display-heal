@@ -1,0 +1,162 @@
+#!/bin/sh
+# TB710FU: recover from the black-screen-after-login failure.
+#
+# Symptom: after a boot the backlight is on but the screen shows nothing, or
+# the desktop appears briefly and goes black.  Pressing the power key twice
+# (screen off, screen on) brings the image back.
+#
+# 2026-11-18 evidence (two distinct boot failures were captured):
+#   A. gnome-shell logs "Page flip failed: drmModeAtomicCommit: 无效的参数" on
+#      the first atomic commit of the session and mutter does not fall back to
+#      a full modeset, so the CRTC never lights up.
+#   B. No error at all: the CRTC scans out a cleared (all-black) framebuffer and
+#      mutter keeps re-submitting that same buffer; the DPU layer-mixer CRC is
+#      0x00000000 for every frame.  A DPMS power cycle makes mutter allocate a
+#      new buffer and repaint, and the CRC becomes non-zero.
+#
+# Both are "the first frames after the startup modeset are lost and mutter does
+# not repaint".  This helper therefore checks the actual scanout content via
+# the DPU layer-mixer CRC (debugfs, no DRM master needed) a few times during
+# startup and, if the output is provably black, power-cycles DPMS through
+# mutter -- exactly what pressing the power key twice does.  The journal
+# message from case A is used as a fallback when the CRC cannot be read.
+set -u
+
+SHELL_USER=alarm
+RUN_DIR=/run/user/1000
+BUS=unix:path=$RUN_DIR/bus
+LOG=/var/log/tb-display-heal.log
+MARK=/run/tb-display-heal.done
+CRC_CTL=/sys/kernel/debug/dri/1/crtc-0/crc/control
+CRC_DATA=/sys/kernel/debug/dri/1/crtc-0/crc/data
+SAMPLE_FRAMES=6
+SAMPLE_TIMEOUT=6
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+as_user() {
+    runuser -u "$SHELL_USER" -- env DBUS_SESSION_BUS_ADDRESS="$BUS" "$@"
+}
+
+dpms() { # $1: 1 = off, 0 = on
+    as_user gdbus call --session \
+        --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method org.freedesktop.DBus.Properties.Set \
+        org.gnome.Mutter.DisplayConfig PowerSaveMode "<$1>" >/dev/null 2>&1
+}
+
+snapshot() { # $1: tag
+    {
+        echo "--- $1 $(date '+%F %T')"
+        for f in /sys/class/drm/card1-DSI-1/dpms \
+                 /sys/class/drm/card1-DSI-1/enabled \
+                 /sys/class/backlight/sy7758-backlight/bl_power \
+                 /sys/class/backlight/sy7758-backlight/actual_brightness; do
+            printf '%s=%s\n' "$f" "$(cat "$f" 2>/dev/null)"
+        done
+        cat /sys/kernel/debug/dri/1/crtc-0/state 2>/dev/null
+        cat /sys/kernel/debug/dri/1/crtc-0/status 2>/dev/null
+    } >> "$LOG" 2>&1
+}
+
+# Reads SAMPLE_FRAMES CRCs; prints them.  Returns 0 when at least 3 frames were
+# read, 1 when the compositor produced too few frames to judge.
+crc_sample() {
+    [ -w "$CRC_CTL" ] || return 1
+    echo lm > "$CRC_CTL" 2>/dev/null || return 1
+    out=$(timeout "$SAMPLE_TIMEOUT" head -n "$SAMPLE_FRAMES" "$CRC_DATA" 2>/dev/null)
+    if [ -z "$out" ]; then
+        return 1
+    fi
+    printf '%s\n' "$out"
+    n=$(printf '%s\n' "$out" | grep -c '0x')
+    [ "$n" -ge 3 ]
+}
+
+crc_black() { # input on stdin: CRC lines; 0 when every frame is all-zero
+    awk '{ if ($2 != "0x00000000" || $3 != "0x00000000") { exit 1 } }' 2>/dev/null
+}
+
+crc_off() { echo none > "$CRC_CTL" 2>/dev/null; }
+
+heal() { # $1: reason
+    if [ -e "$MARK" ]; then
+        log "$1, but already healed this boot -- leaving the display alone"
+        return 0
+    fi
+    : > "$MARK"
+    log "$1"
+    snapshot "before heal"
+    sleep 1
+    dpms 1
+    sleep 1
+    dpms 0
+    sleep 3
+    snapshot "after heal"
+    if crc_sample > /tmp/tb-display-heal-crc 2>/dev/null; then
+        if crc_black < /tmp/tb-display-heal-crc; then
+            log "still black after the DPMS cycle (crc all zero)"
+        else
+            log "content back after the DPMS cycle: $(head -1 /tmp/tb-display-heal-crc)"
+        fi
+    else
+        log "could not re-read the CRC after the DPMS cycle"
+    fi
+    crc_off
+    rm -f /tmp/tb-display-heal-crc
+    return 0
+}
+
+# 1. Wait for the user session and for the shell itself (autologin).
+i=0
+while [ ! -S "$RUN_DIR/bus" ] && [ "$i" -lt 150 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+if [ ! -S "$RUN_DIR/bus" ]; then
+    log "no user session bus after ${i}s, nothing to do"
+    exit 0
+fi
+i=0
+while ! pgrep -x gnome-shell >/dev/null 2>&1 && [ "$i" -lt 60 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+log "user session bus ready, shell ${i}s later; watching scanout content"
+
+# Failures logged from here on belong to this session.
+cursor=$(journalctl -b -n0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p')
+
+# 2. Check the real scanout content three times during startup.
+#    10 s: the shell has painted its first frames.
+#    20 s: still early enough for a "desktop appeared then went black" case.
+#    35 s: last chance before the user starts interacting.
+for delay in 10 20 35; do
+    sleep "$delay"
+    if crc_sample > /tmp/tb-display-heal-crc 2>/dev/null; then
+        if crc_black < /tmp/tb-display-heal-crc; then
+            log "scanout is all black after startup ($(head -1 /tmp/tb-display-heal-crc))"
+            rm -f /tmp/tb-display-heal-crc
+            crc_off
+            heal "black framebuffer detected"
+            exit 0
+        fi
+        log "scanout ok: $(head -1 /tmp/tb-display-heal-crc)"
+        rm -f /tmp/tb-display-heal-crc
+    else
+        rm -f /tmp/tb-display-heal-crc
+        log "could not read the CRC (compositor idle?), trying the journal"
+        if [ -n "$cursor" ] &&
+           journalctl -b --no-pager --after-cursor="$cursor" -o cat 2>/dev/null |
+               grep -q "Page flip failed"; then
+            crc_off
+            heal "Page flip failed and no CRC to judge by"
+            exit 0
+        fi
+    fi
+done
+
+crc_off
+log "display looks fine, nothing to do"
+exit 0

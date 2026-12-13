@@ -1,0 +1,25 @@
+#!/bin/sh
+# TB710FU: gnome-control-center's About page asks this helper for the GL
+# renderer string. Mesa's freedreno driver reports the internal chip name
+# ("FD750"), and that is what Settings showed under "Graphics".
+# Translate it to the marketing name; pass anything else through untouched.
+#
+# The real helper is kept next to this one as
+#   gnome-control-center-print-renderer.orig
+# Environment override: TB_GPU_NAME.
+set -u
+
+orig=/usr/lib/gnome-control-center-print-renderer.orig
+[ -x "$orig" ] || exit 1
+
+out=$("$orig") || exit $?
+[ -n "$out" ] || exit 0
+
+case $out in
+FD750*|fd750*)
+    printf '%s\n' "${TB_GPU_NAME:-Qualcomm Adreno 750}"
+    ;;
+*)
+    printf '%s\n' "$out"
+    ;;
+esac

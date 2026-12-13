@@ -9,7 +9,6 @@ for f in \
   /etc/systemd/system/tb-cover-daemon.service \
   /etc/systemd/system/tb-gpu-boost.service \
   /etc/systemd/system/tb-powerprofiles.service \
-  /etc/systemd/system/tb-volume-swap.service \
   /etc/systemd/system/hexagonrpcd-adsp-sensorspd.service \
   /etc/systemd/system/s302-1000.service \
   /etc/systemd/system/power-profiles-daemon.service \

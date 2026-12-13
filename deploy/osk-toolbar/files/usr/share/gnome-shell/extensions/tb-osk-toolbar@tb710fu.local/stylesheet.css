@@ -1,0 +1,92 @@
+/* TB710FU OSK toolbar — loaded at runtime by extension.js via
+ * St.Theme.load_stylesheet(); not picked up automatically. */
+
+.tb-osk-toolbar {
+    spacing: 6px;
+    padding: 4px 8px;
+    background-color: rgba(22, 22, 24, 0.96);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.tb-osk-toolbar-button {
+    border-radius: 9px;
+    padding: 6px 4px;
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #f6f6f6;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.tb-osk-toolbar-button:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.tb-osk-toolbar-button:active,
+.tb-osk-toolbar-button:checked {
+    background-color: rgba(53, 132, 228, 0.85);
+    color: #ffffff;
+}
+
+.tb-osk-clip-backdrop {
+    background-color: rgba(0, 0, 0, 0.35);
+}
+
+.tb-osk-clip-panel {
+    background-color: rgba(28, 28, 30, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 8px;
+    spacing: 6px;
+}
+
+.tb-osk-clip-header {
+    spacing: 8px;
+    padding: 2px 4px 4px 4px;
+}
+
+.tb-osk-clip-title {
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.tb-osk-clip-clear {
+    border-radius: 8px;
+    padding: 3px 12px;
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+    font-size: 13px;
+}
+
+.tb-osk-clip-clear:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+.tb-osk-clip-empty {
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 14px;
+    padding: 12px 6px;
+}
+
+.tb-osk-clip-scroll {
+    min-height: 40px;
+}
+
+.tb-osk-clip-list {
+    spacing: 4px;
+}
+
+.tb-osk-clip-item {
+    border-radius: 8px;
+    padding: 8px 10px;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.tb-osk-clip-item:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.tb-osk-clip-item-label {
+    color: #f2f2f2;
+    font-size: 14px;
+}

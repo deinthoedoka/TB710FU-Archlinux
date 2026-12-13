@@ -1,0 +1,14 @@
+[Unit]
+Description=TB710FU: gnome-shell 崩溃取证（重定位金丝雀 + 页面操作探针对账）
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb-shell-watch
+Restart=always
+RestartSec=5
+Nice=10
+# 只读 /proc/<shell>/mem 和写 /var/lib/tb-shell-watch，不加沙箱限制
+
+[Install]
+WantedBy=multi-user.target

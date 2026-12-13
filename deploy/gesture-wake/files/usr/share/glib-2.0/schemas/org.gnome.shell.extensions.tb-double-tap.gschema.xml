@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tb-double-tap"
+          path="/org/gnome/shell/extensions/tb-double-tap/">
+
+    <key name="sleep-enabled" type="b">
+      <default>true</default>
+      <summary>桌面双击熄屏</summary>
+      <description>在桌面（无应用窗口遮挡的区域）双击后立即锁屏并关闭屏幕。应用窗口、顶栏、Dock、虚拟键盘上的双击不触发。图标上双击会同时打开文件，介意的话可以关掉本开关。</description>
+    </key>
+
+    <key name="wake-enabled" type="b">
+      <default>true</default>
+      <summary>双击亮屏</summary>
+      <description>屏幕熄灭或系统挂起后，在屏幕上双击唤醒。开关由 tb-gesture-wake 守护进程同步到内核（触屏手势模式 + 面板保电），改完立即生效。</description>
+    </key>
+
+    <key name="window-ms" type="i">
+      <default>300</default>
+      <range min="150" max="600"/>
+      <summary>双击判定窗口（毫秒）</summary>
+      <description>第一次抬起和第二次按下之间隔多久以内算双击。调大更容易触发，调小可避开桌面图标的双击打开。</description>
+    </key>
+
+    <key name="tap-max-ms" type="i">
+      <default>250</default>
+      <range min="80" max="500"/>
+      <summary>单击最长时间（毫秒）</summary>
+      <description>按下到抬起超过这个时长算长按/拖拽，不算双击的组成。</description>
+    </key>
+
+    <key name="move-tolerance" type="i">
+      <default>28</default>
+      <range min="8" max="120"/>
+      <summary>点按位移容差（逻辑像素）</summary>
+      <description>触摸期间位移超过这个值就不算点按（按住拖动不会触发）。</description>
+    </key>
+
+    <key name="tap-distance" type="i">
+      <default>60</default>
+      <range min="12" max="240"/>
+      <summary>两次点按最大间距（逻辑像素）</summary>
+      <description>组成双击的两下点按，落点距离不能超过这个值。</description>
+    </key>
+
+    <key name="debug-log" type="b">
+      <default>false</default>
+      <summary>把双击判定写进 journal</summary>
+      <description>排障用：每次点按都打印坐标、分类结果和是否构成双击。</description>
+    </key>
+
+  </schema>
+</schemalist>

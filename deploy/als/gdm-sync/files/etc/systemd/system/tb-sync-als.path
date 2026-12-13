@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch alarm ALS profile and dconf to sync to GDM
+
+[Path]
+PathChanged=/home/alarm/.config/tb-als-profile.json
+PathChanged=/home/alarm/.config/dconf/user
+Unit=tb-sync-als.service
+
+[Install]
+WantedBy=multi-user.target

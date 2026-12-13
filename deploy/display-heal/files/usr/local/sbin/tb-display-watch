@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""TB710FU: heal the black screen that follows a new GNOME session.
+
+2026-11-19 user report: after logging out, the GDM greeter (and sometimes the
+session after entering the password) comes up with the backlight on but the
+screen black; pressing the power key twice brings the image back.
+
+This is the same failure class as the 2026-11-18 boot-time black screen
+(deploy/display-heal/README.md): the first frames after the session's modeset
+are lost and mutter keeps scanning a black framebuffer.  boot-time is covered
+by tb-display-heal; this daemon covers *every* later gnome-shell start, i.e.
+the GDM greeter and the user session.
+
+What it does for each new gnome-shell (greeter and user session):
+
+  * samples the DPU layer-mixer CRC (debugfs, no DRM master needed) a handful of
+    times during the first minute;
+  * when three consecutive samples are all-black *and* the backlight is on
+    (bl_power=0) and DPMS is On, it performs a DPMS off/on cycle through that
+    session's Mutter (org.gnome.Mutter.DisplayConfig.PowerSaveMode 1 -> 0),
+    which is exactly what pressing the power key twice does (panel
+    disable/unprepare/prepare);
+  * logs everything, including the CRC after the heal, to
+    /var/log/tb-display-watch.log.
+
+Nothing is done when the scanout has content, and nothing is done while the
+screen is legitimately blanked (DPMS off / backlight off), so a normal session
+start does not flicker.
+
+  tb-display-watch                 run as a service
+  tb-display-watch --check         sample every current shell once and exit
+"""
+
+import os
+import re
+import subprocess
+import sys
+import time
+
+LOG = "/var/log/tb-display-watch.log"
+CRC_CTL = "/sys/kernel/debug/dri/1/crtc-0/crc/control"
+CRC_DATA = "/sys/kernel/debug/dri/1/crtc-0/crc/data"
+CRTC_STATUS = "/sys/kernel/debug/dri/1/crtc-0/status"
+BL_POWER_GLOB = "/sys/class/backlight/*/bl_power"
+DPMS_GLOB = "/sys/class/drm/card*-DSI-1/dpms"
+
+# seconds after the shell process appears
+SCHEDULE = [2, 4, 6, 8, 10, 13, 16, 20, 25, 30, 40, 55, 70]
+BLACK_RUN = 3       # consecutive all-black samples before healing
+MIN_FRAMES = 1      # one scanned-out frame is enough to judge its CRC
+BOOT_GRACE = 90     # leave the boot case to tb-display-heal
+# 第二成因会话启动黑屏（合成器画黑帧后主平面冻结）CRC 从头到尾「读不到」，
+# 与健康空闲（同样读不到）无法区分——2026-11-20 greeter 黑屏因此漏治。不再
+# 依赖检测：每个新会话开始 START_CYCLE_AT 秒后无条件做一次 DPMS 循环。
+START_CYCLE_AT = 10
+LOG_MAX = 512 * 1024
+
+
+def log(msg):
+    line = "%s %s\n" % (time.strftime("%F %T"), msg)
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > LOG_MAX:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+    try:
+        with open(LOG, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+
+def read_first(pattern):
+    import glob
+    for path in sorted(glob.glob(pattern)):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            continue
+    return "?"
+
+
+def uptime():
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except OSError:
+        return 0.0
+
+
+def frame_count():
+    try:
+        with open(CRTC_STATUS) as f:
+            m = re.search(r"total_framecount:\s*(\d+)", f.read())
+            return int(m.group(1)) if m else -1
+    except OSError:
+        return -1
+
+
+def crc_sample():
+    """Returns (frames, all_black, first_line) or None when no frames were read."""
+    try:
+        with open(CRC_CTL, "w") as f:
+            f.write("lm\n")
+    except OSError:
+        return None
+    try:
+        p = subprocess.run(["timeout", "2", "head", "-n", "2", CRC_DATA],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=5)
+    except Exception:
+        return None
+    lines = [l for l in p.stdout.decode("ascii", "replace").splitlines()
+             if l.startswith("0x")]
+    if not lines:
+        return None
+    black = True
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            if int(parts[1], 16) != 0 or int(parts[2], 16) != 0:
+                black = False
+                break
+        except ValueError:
+            return None
+    return len(lines), black, lines[0]
+
+
+def crc_off():
+    try:
+        with open(CRC_CTL, "w") as f:
+            f.write("none\n")
+    except OSError:
+        pass
+
+
+# /proc scan cache.  A blind scan costs one open+read per process (~350 on this
+# device) and, at 1 Hz, burned ~2.4 % of a core all day long.  Probe only the
+# PIDs that are new since the last scan, remember the shell info we already
+# have, and do one full rescan every FULL_SCAN seconds to survive PID reuse.
+FULL_SCAN = 30.0
+_seen_pids = set()
+_last_full = 0.0
+_shells = {}
+
+
+def _probe(pid):
+    """{uid, gid, mode} when pid is a gnome-shell, else None."""
+    try:
+        with open("/proc/%d/comm" % pid) as f:
+            if f.read().strip() != "gnome-shell":
+                return None
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmdline = f.read().decode("utf-8", "replace")
+        m = re.search(r"--mode=([a-z-]+)", cmdline)
+        uid = gid = None
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    uid = int(line.split()[1])
+                elif line.startswith("Gid:"):
+                    gid = int(line.split()[1])
+                if uid is not None and gid is not None:
+                    break
+    except OSError:
+        return None
+    if uid is None or gid is None:
+        return None
+    return {"uid": uid, "gid": gid, "mode": m.group(1) if m else "?"}
+
+
+def shells():
+    """pid -> {uid, gid, mode} for every running gnome-shell."""
+    global _last_full
+    now = time.monotonic()
+    try:
+        pids = {int(n) for n in os.listdir("/proc") if n.isdigit()}
+    except OSError:
+        return {}
+    for pid in list(_shells):
+        if pid not in pids:
+            del _shells[pid]
+    if now - _last_full > FULL_SCAN:
+        todo, _last_full = pids, now
+    else:
+        todo = pids - _seen_pids
+    _seen_pids.clear()
+    _seen_pids.update(pids)
+    for pid in todo:
+        info = _probe(pid)
+        if info is None:
+            _shells.pop(pid, None)
+        else:
+            _shells[pid] = info
+    return dict(_shells)
+
+
+def dpms(uid, gid, value):
+    """Set Mutter's PowerSaveMode for that session (1 = off, 0 = on)."""
+    bus = "/run/user/%d/bus" % uid
+    if not os.path.exists(bus):
+        return False
+    cmd = ["setpriv", "--reuid=%d" % uid, "--regid=%d" % gid, "--clear-groups",
+           "env", "DBUS_SESSION_BUS_ADDRESS=unix:path=%s" % bus,
+           "gdbus", "call", "--session",
+           "--dest", "org.gnome.Mutter.DisplayConfig",
+           "--object-path", "/org/gnome/Mutter/DisplayConfig",
+           "--method", "org.freedesktop.DBus.Properties.Set",
+           "org.gnome.Mutter.DisplayConfig", "PowerSaveMode", "<%d>" % value]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=6)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def sample_text(pid, age):
+    s = crc_sample()
+    crc_off()
+    dpms_state = read_first(DPMS_GLOB)
+    bl = read_first(BL_POWER_GLOB)
+    fc = frame_count()
+    if s is None:
+        return None, ("pid=%d t=%.0fs CRC 读不到（没有帧：合成器空闲或 CRTC 未使能）"
+                      " dpms=%s bl_power=%s fb_frames=%d"
+                      % (pid, age, dpms_state, bl, fc))
+    frames, black, first = s
+    return (frames, black, dpms_state, bl), (
+        "pid=%d t=%.0fs CRC %s（%d 帧%s） dpms=%s bl_power=%s fb_frames=%d"
+        % (pid, age, first, frames, " 全黑" if black else "", dpms_state, bl, fc))
+
+
+def check():
+    up = uptime()
+    found = shells()
+    if not found:
+        print("没有运行中的 gnome-shell")
+    for pid, info in sorted(found.items()):
+        _, text = sample_text(pid, 0)
+        print("uid=%d gid=%d mode=%s %s" % (info["uid"], info["gid"],
+                                            info["mode"], text))
+    crc_off()
+    print("uptime=%.0fs" % up)
+    return 0
+
+
+def main():
+    log("启动；跟踪每个新 gnome-shell（greeter / user）的扫描内容，黑屏时做一次 DPMS 循环")
+    trackers = {}
+    # 服务启动时已存在的会话：启动窗口早已过去，跳过无条件循环
+    # （响应式全黑检测照常生效），避免服务重启时给它们白白闪一次屏。
+    for pid, info in shells().items():
+        trackers[pid] = dict(info, start=time.monotonic(), idx=0,
+                             black_run=0, healed=False, start_cycled=True)
+        log("已有 shell: pid=%d uid=%d mode=%s（跳过启动循环）"
+            % (pid, info["uid"], info["mode"]))
+    while True:
+        now = time.monotonic()
+        current = shells()
+
+        for pid, info in current.items():
+            if pid not in trackers:
+                trackers[pid] = dict(info, start=now, idx=0,
+                                     black_run=0, healed=False,
+                                     start_cycled=False)
+                log("新 shell: pid=%d uid=%d mode=%s"
+                    % (pid, info["uid"], info["mode"]))
+
+        for pid in list(trackers):
+            if pid not in current:
+                t = trackers.pop(pid)
+                log("shell pid=%d 退出（跟踪 %.0fs，连续黑样 %d）"
+                    % (pid, now - t["start"], t["black_run"]))
+                continue
+
+            t = trackers[pid]
+            age = now - t["start"]
+            if t["idx"] >= len(SCHEDULE) or age < SCHEDULE[t["idx"]]:
+                continue
+            t["idx"] += 1
+
+            result, text = sample_text(pid, age)
+            log(text)
+
+            # 会话启动黑屏防护（无条件 DPMS 循环，理由见 START_CYCLE_AT 注释）：
+            # 开机宽限内不动（tb-display-heal 负责）；响应式治愈已做过的不重复；
+            # 背光没亮 / DPMS 已 Off 时不做；另一个会话刚起时不做（登录会同时
+            # 拆掉 greeter）。age 上限避免服务重启时给已运行会话补做循环。
+            if (not t["start_cycled"] and not t["healed"]
+                    and START_CYCLE_AT <= age <= START_CYCLE_AT + 15
+                    and uptime() >= BOOT_GRACE
+                    and read_first(DPMS_GLOB) == "On"
+                    and read_first(BL_POWER_GLOB) == "0"):
+                other = [p for p in trackers if p != pid
+                         and now - trackers[p]["start"] < 15]
+                if not other:
+                    t["start_cycled"] = True
+                    log("pid=%d mode=%s 新会话 %.0fs：无条件 DPMS 循环一次"
+                        "（会话启动黑屏防护）" % (pid, t["mode"], age))
+                    ok1 = dpms(t["uid"], t["gid"], 1)
+                    time.sleep(1)
+                    ok0 = dpms(t["uid"], t["gid"], 0)
+                    log("DPMS 1→0 结果：off=%s on=%s" % (ok1, ok0))
+                    time.sleep(3)
+
+            if result is None:
+                t["black_run"] = 0
+                continue
+
+            frames, black, dpms_state, bl = result
+            judged = frames >= MIN_FRAMES
+            if judged and black and dpms_state == "On" and bl == "0":
+                t["black_run"] += 1
+            else:
+                t["black_run"] = 0
+
+            if (t["black_run"] < BLACK_RUN or t["healed"]
+                    or not judged or age < 6):
+                continue
+
+            if uptime() < BOOT_GRACE:
+                log("pid=%d 开机 %.0fs 内黑屏，交给 tb-display-heal，这里不动手"
+                    % (pid, uptime()))
+                continue
+
+            # Do not power-cycle the display while another session is starting
+            # (logging in tears the greeter down at the same moment).
+            other = [p for p in trackers if p != pid
+                     and now - trackers[p]["start"] < 15]
+            if other:
+                log("pid=%d 黑屏，但另一个 shell 刚起（%s），本轮不动手"
+                    % (pid, ",".join(str(p) for p in other)))
+                continue
+
+            t["healed"] = True
+            log("pid=%d mode=%s 连续 %d 次全黑（背光在、DPMS On）→ 做 DPMS 循环"
+                % (pid, t["mode"], t["black_run"]))
+            ok1 = dpms(t["uid"], t["gid"], 1)
+            time.sleep(1)
+            ok0 = dpms(t["uid"], t["gid"], 0)
+            log("DPMS 1→0 结果：off=%s on=%s" % (ok1, ok0))
+            time.sleep(3)
+            after, text = sample_text(pid, age + 4)
+            log("治愈后：%s" % text)
+            if after is not None and not after[1]:
+                log("pid=%d 画面已恢复" % pid)
+            else:
+                log("pid=%d DPMS 循环后仍是黑帧（或读不到 CRC）" % pid)
+            crc_off()
+
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    if "--check" in sys.argv[1:]:
+        sys.exit(check())
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

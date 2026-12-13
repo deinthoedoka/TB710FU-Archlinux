@@ -1,0 +1,87 @@
+# Deploy the capture-enabled device tree into /boot.
+#
+# /boot/sm8650-lenovo-tb710fu.dtb is an unpackaged file owned by the boot chain
+# (systemd-boot loads it via /loader/entries/arch.conf), so pacman cannot own it.
+# Keep the canonical copy in /usr/share/tb710fu-mic/ and install it here.
+deploy_dtb() {
+    src=/usr/share/tb710fu-mic/sm8650-lenovo-tb710fu.dtb
+    dst=/boot/sm8650-lenovo-tb710fu.dtb
+    [ -f "$src" ] || { echo "tb710fu-mic: DTB payload missing: $src" >&2; return 1; }
+
+    # Only touch a board that actually uses this device tree.
+    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+        echo "tb710fu-mic: device tree already up to date."
+        return 0
+    fi
+
+    backup=/var/backups/tb710fu-mic
+    mkdir -p "$backup"
+    if [ -f "$dst" ]; then
+        stamp=$(date +%Y%m%d-%H%M%S)
+        cp -p "$dst" "$backup/sm8650-lenovo-tb710fu.dtb.$stamp"
+        echo "tb710fu-mic: backed up previous DTB to $backup/sm8650-lenovo-tb710fu.dtb.$stamp"
+        # Keep the three most recent backups.
+        ls -1t "$backup"/sm8650-lenovo-tb710fu.dtb.* 2>/dev/null | tail -n +4 | xargs -r rm -f
+    fi
+
+    cp -f "$src" "$dst"
+    sync
+    echo "tb710fu-mic: installed capture-enabled DTB (a reboot is required)."
+}
+
+post_install() {
+    deploy_dtb || true
+
+    # Drop the pre-OTA per-user unit if an earlier manual install left one.
+    for home in /home/*; do
+        [ -d "$home/.config/systemd/user" ] || continue
+        if [ -f "$home/.config/systemd/user/tb-mic-route.service" ]; then
+            owner=$(stat -c %U "$home")
+            runuser -l "$owner" -c \
+                'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now tb-mic-route.service' \
+                >/dev/null 2>&1 || true
+            rm -f "$home/.config/systemd/user/tb-mic-route.service"
+            rm -f "$home/.config/systemd/user/default.target.wants/tb-mic-route.service"
+            echo "tb710fu-mic: removed legacy per-user unit for $owner"
+        fi
+    done
+
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now tb-mic-route.service >/dev/null 2>&1 || true
+
+    # PipeWire re-reads the new source object on restart. The capture path only
+    # exists after the new DTB is active, so this is best-effort on first install.
+    for uid in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
+        runuser -l "$(id -un "$uid")" -c \
+            'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user try-restart pipewire pipewire-pulse wireplumber' \
+            >/dev/null 2>&1 || true
+    done
+
+    echo "TB710FU 内置麦克风已安装。"
+    echo "首次使用需要重启，之后在「设置 → 声音」里选择「TB710FU 内置麦克风」作为输入设备。"
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    systemctl disable --now tb-mic-route.service >/dev/null 2>&1 || true
+    rm -f /etc/pipewire/pipewire.conf.d/52-tb710fu-mic.conf
+
+    # Restore the newest surviving DTB backup.
+    backup=/var/backups/tb710fu-mic
+    newest=$(ls -1t "$backup"/sm8650-lenovo-tb710fu.dtb.* 2>/dev/null | head -1)
+    if [ -n "$newest" ]; then
+        cp -f "$newest" /boot/sm8650-lenovo-tb710fu.dtb
+        sync
+        echo "tb710fu-mic: restored device tree from $newest (a reboot is required)."
+    else
+        echo "tb710fu-mic: no DTB backup found; /boot left untouched." >&2
+    fi
+}
+
+post_remove() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "TB710FU 内置麦克风路由已移除。"
+}

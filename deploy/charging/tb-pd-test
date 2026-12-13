@@ -1,0 +1,42 @@
+#!/bin/bash
+# TB710FU charger_pd restart probe: capture state before/after pdr_restart_pd().
+# Deployed to /usr/local/sbin/tb-pd-test. Requires tb_pd_restart.ko at
+# /usr/local/sbin/tb_pd_restart.ko. Read-only except the deliberate PDR request.
+PS=/sys/class/power_supply
+U=/sys/kernel/debug/usb/ucsi/pmic_glink.ucsi.0
+snap() {
+	local tag=$1
+	local bat_cur usb_on icl st mode pd cur_max usb_type
+	bat_cur=$(cat $PS/battery/current_now 2>/dev/null)
+	usb_on=$(cat $PS/qcom-battmgr-usb/online 2>/dev/null)
+	icl=$(cat $PS/qcom-battmgr-usb/input_current_limit 2>/dev/null)
+	st=$(cat $PS/battery/status 2>/dev/null)
+	mode=$(cat /sys/class/typec/port0/power_operation_mode 2>/dev/null)
+	pd=$(cat /sys/class/typec/port0/port0-partner/supports_usb_power_delivery 2>/dev/null)
+	cur_max=$(cat $PS/ucsi-source-psy-pmic_glink.ucsi.01/current_max 2>/dev/null)
+	usb_type=$(cat $PS/ucsi-source-psy-pmic_glink.ucsi.01/usb_type 2>/dev/null)
+	echo "$tag bat_cur=$bat_cur usb_on=$usb_on icl=$icl status=$st typec=$mode pd_partner=$pd ucsi_max=$cur_max usb_type=$usb_type"
+}
+
+MOD=${1:-/usr/local/sbin/tb_pd_restart.ko}
+rmmod tb_pd_restart 2>/dev/null
+insmod "$MOD" || { echo "insmod failed"; exit 1; }
+sleep 2
+echo "== pdr status =="; cat /sys/kernel/debug/tb-pd-restart/status 2>&1
+echo "== BEFORE =="; snap before
+dmesg | grep -c "tb_pd_restart" >/dev/null
+echo "== TRIGGER =="
+if echo 1 > /sys/kernel/debug/tb-pd-restart/restart 2>/tmp/tb-pd-rc.txt; then
+	echo "restart rc=0 (accepted)"
+else
+	echo "restart FAILED: $(cat /tmp/tb-pd-rc.txt)"
+fi
+echo "== wait 10s for DOWN/UP + ucsi re-register =="
+sleep 10
+echo "== AFTER =="; snap after
+sleep 10
+snap after10
+echo "== dmesg (PDR/ucsi/battmgr) =="
+dmesg | grep -iE "tb_pd_restart|PDR|ucsi|ppm|battmgr|charger" | tail -30
+rmmod tb_pd_restart 2>/dev/null
+echo "== DONE =="

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- 手电筒（熄灭）：Adwaita Symbolic 风格，竖直居中、实心圆角、带镂空开关 -->
+  <g fill="#2e3436">
+    <!-- 灯头前缘盖 -->
+    <rect x="4" y="1" width="8" height="2" rx="1"/>
+    <!-- 梯形灯头 -->
+    <path d="M4.2 3.8h7.6l-1.5 2.7H5.7Z"/>
+    <!-- 圆柱手柄（含镂空开关胶囊） -->
+    <path fill-rule="evenodd" d="M5.7 7.3h4.6v6.2A1.5 1.5 0 0 1 8.8 15H7.2a1.5 1.5 0 0 1-1.5-1.5Zm2.3 1.4a.8.8 0 0 0-.8.8v1.4a.8.8 0 0 0 1.6 0V9.5a.8.8 0 0 0-.8-.8Z"/>
+  </g>
+</svg>

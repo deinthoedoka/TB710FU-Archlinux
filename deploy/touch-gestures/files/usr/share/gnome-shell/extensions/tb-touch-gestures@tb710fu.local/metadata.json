@@ -1,0 +1,9 @@
+{
+  "name": "TB710FU Touch Gestures",
+  "description": "安卓式全面屏手势：左右边缘内滑=返回，底部上滑=多任务，上滑停住=应用网格，顶部下滑=快捷设置",
+  "uuid": "tb-touch-gestures@tb710fu.local",
+  "settings-schema": "org.gnome.shell.extensions.tb-touch-gestures",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "version": 1
+}

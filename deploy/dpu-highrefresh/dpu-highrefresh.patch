@@ -1,0 +1,98 @@
+--- /tmp/dpu_crtc.pre.c	2026-11-18 20:17:19.119363455 +0800
++++ src/dpu_crtc.c	2026-11-18 20:17:19.111444744 +0800
+@@ -1866,9 +1866,19 @@
+ 
+ 	/*
+ 	 * The given mode, adjusted for the perf clock factor, should not exceed
+-	 * the max core clock rate
++	 * the max core clock rate.
++	 *
++	 * On the Lenovo TB710FU the vendor drives this 3200x2000 panel at 144Hz
++	 * with the very same 514 MHz MDP OPP table (the stock DT lists
++	 * 200/325/375/514 MHz), so the DPU only has to push the active area:
++	 * 3200*2000*144/2 = 460.8 MHz.  mode->clock also contains the blanking
++	 * period, which makes 144Hz look like 602 MHz here and would throw away
++	 * the only mode the panel can do.  Skip the rejection on this machine -
++	 * the clock vote is still clamped to max_core_clk_rate when the CRTC is
++	 * updated, so nothing can be overclocked.
+ 	 */
+-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
++	if (!of_machine_is_compatible("lenovo,tb710fu") &&
++	    dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
+ 		return MODE_CLOCK_HIGH;
+ 
+ 	/*
+--- /tmp/dpu_plane.pre.c	2026-11-18 20:17:19.119462085 +0800
++++ src/dpu_plane.c	2026-11-18 20:17:19.111521974 +0800
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/dma-buf.h>
++#include <linux/of.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_uapi.h>
+@@ -806,8 +807,15 @@
+ 			return ret;
+ 	}
+ 
+-	/* max clk check */
+-	if (_dpu_plane_calc_clk(mode, pipe_cfg) > kms->perf.max_core_clk_rate) {
++	/*
++	 * max clk check -- same reasoning as dpu_crtc_mode_valid(): on the
++	 * Lenovo TB710FU the vendor runs 144Hz inside the same 514 MHz cap,
++	 * and _dpu_plane_calc_clk() charges the blanking period to the pipe,
++	 * which turns that into a spurious commit failure.  The clock vote is
++	 * clamped in dpu_core_perf regardless.
++	 */
++	if (!of_machine_is_compatible("lenovo,tb710fu") &&
++	    _dpu_plane_calc_clk(mode, pipe_cfg) > kms->perf.max_core_clk_rate) {
+ 		DPU_DEBUG_PLANE(pdpu, "plane exceeds max mdp core clk limits\n");
+ 		return -E2BIG;
+ 	}
+--- /tmp/phy.pre.c	2026-11-18 20:58:18.456182419 +0800
++++ src/dsi_phy_7nm.c	2026-11-18 20:58:18.448249617 +0800
+@@ -1068,18 +1068,31 @@
+ 	       timing->hs_trail, timing->hs_rqst,
+ 	       timing->shared_timings.clk_pre, timing->shared_timings.clk_post);
+ 
+-	timing->clk_zero = 0x27;
+-	timing->clk_prepare = 0x0a;
+-	timing->clk_trail = 0x0a;
+-	timing->hs_exit = 0x1b;
+-	timing->hs_zero = 0x19;
+-	timing->hs_prepare = 0x0a;
+-	timing->hs_trail = 0x0b;
+-	timing->hs_rqst = 0x0a;
+-	timing->shared_timings.clk_pre = 0x20;
+-	timing->shared_timings.clk_post = 0x0f;
+-	pr_err("TBPHTAG %s overridden with vendor nt36532 timings\n",
+-	       dev_name(&phy->pdev->dev));
++	/*
++	 * The vendor constants above are a single set captured from the stock
++	 * DT at the 120Hz bit rate.  They are raw UI counts, i.e. they only
++	 * match the rate they were captured at; at 144Hz (1.36-1.44 GHz) they
++	 * are off by 13-20% and the panel locks HS but samples the wrong bits,
++	 * which shows up as colour blocks / diagonal noise.  Keep them for the
++	 * bring-up rate and let the driver compute its own values above it.
++	 */
++	if (clk_req->bitclk_rate < 1250000000UL) {
++		timing->clk_zero = 0x27;
++		timing->clk_prepare = 0x0a;
++		timing->clk_trail = 0x0a;
++		timing->hs_exit = 0x1b;
++		timing->hs_zero = 0x19;
++		timing->hs_prepare = 0x0a;
++		timing->hs_trail = 0x0b;
++		timing->hs_rqst = 0x0a;
++		timing->shared_timings.clk_pre = 0x20;
++		timing->shared_timings.clk_post = 0x0f;
++		pr_err("TBPHTAG %s overridden with vendor nt36532 timings (bitclk %lu)\n",
++		       dev_name(&phy->pdev->dev), clk_req->bitclk_rate);
++	} else {
++		pr_err("TBPHTAG %s using calculated timings (bitclk %lu)\n",
++		       dev_name(&phy->pdev->dev), clk_req->bitclk_rate);
++	}
+ 
+ 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
+ 		pr_warn("PLL turned on before configuring PHY\n");

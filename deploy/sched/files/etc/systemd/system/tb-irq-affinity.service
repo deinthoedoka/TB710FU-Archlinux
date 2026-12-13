@@ -1,0 +1,12 @@
+[Unit]
+Description=TB710FU: keep high-frequency IRQs off the only little core (cpu0)
+Documentation=file:///usr/local/sbin/tb-irq-affinity
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb-irq-affinity
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+# tb710fu-system-updater — updaterd r2
+# r2 (2026-11-22): TB_OVERWRITE_GLOBS 增加 usr/lib/modules/*，
+# 允许 pacman 包接管/替换裸装机的内核模块文件。
+
+pre_upgrade() {
+    mkdir -p /var/backups/tb710fu-update
+    [ -f /usr/local/bin/tb-updaterd ] && cp -f /usr/local/bin/tb-updaterd \
+        /var/backups/tb710fu-update/tb-updaterd.pre-r2 || true
+}
+
+post_install() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        # 守护进程是 socket 按需激活的；空闲 180s 自动退出后，
+        # 下次激活即运行新代码，无需冒险原地重启
+        systemctl enable --quiet tb-updaterd.socket 2>/dev/null || true
+    fi
+    echo "tb-updaterd r2 已安装；正在运行的旧实例空闲退出后自动生效（无需重启系统）。"
+}
+
+post_remove() {
+    # 卸载本包会带走 /usr/local/bin/tb-updaterd（pacman 跟踪文件）；
+    # 还原 pre_upgrade 备份的旧版守护进程，保持更新器可用
+    if [ -f /var/backups/tb710fu-update/tb-updaterd.pre-r2 ]; then
+        cp -f /var/backups/tb710fu-update/tb-updaterd.pre-r2 /usr/local/bin/tb-updaterd
+        chmod 755 /usr/local/bin/tb-updaterd
+        echo "tb-updaterd 已还原为备份版本。"
+    fi
+}

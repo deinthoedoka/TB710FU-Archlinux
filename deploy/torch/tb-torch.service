@@ -1,0 +1,19 @@
+[Unit]
+Description=TB710FU torch control (PM8550 flash LED)
+After=dbus.service systemd-modules-load.service
+# LED 节点靠 tb_flash_overlay 模块建出来；模块由 /etc/modules-load.d/tb-flash.conf 加载。
+ConditionPathExists=/sys/class/leds/tb710fu:flash:rear
+
+[Service]
+# 不用 Type=dbus：配合策略失败时会反复重启，Type=simple 更直观。
+Type=simple
+ExecStart=/usr/local/libexec/tb-torch-daemon
+# 兜底关灯：进程异常退出也不留一盏亮着的灯
+ExecStopPost=/bin/sh -c '[ -w /sys/class/leds/tb710fu:flash:rear/brightness ] && echo 0 > /sys/class/leds/tb710fu:flash:rear/brightness || true'
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

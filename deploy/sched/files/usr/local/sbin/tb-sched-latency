@@ -1,0 +1,40 @@
+#!/bin/sh
+# TB710FU: EEVDF 基础时间片调优（2026-11-19）
+#
+# 只改一个内核旋钮：/sys/kernel/debug/sched/base_slice_ns
+#
+# 为什么：本机是 1+4+1 拓扑（cpu1/2 被固件熔断），内核把默认时间片按
+# "0.70ms * (1 + ilog2(ncpus))" 放大成 2.1ms。实测（deploy/sched/README.md
+# 有完整数据）在超订负载下，UI 线程每 16.6ms 唤醒一次，超过 1ms 的唤醒
+# 延迟占 20%；把时间片降到 0.5ms 后降到 1-2%，而 6/12 线程 sha256 吞吐
+# 完全不变（12.19 GB/s 四个档位一致）。
+#
+# 覆盖默认值：写 /etc/default/tb-sched-latency 里的
+#   TB_SCHED_BASE_SLICE_NS=750000
+# 然后 systemctl restart tb-sched-latency
+set -eu
+
+CONF=/etc/default/tb-sched-latency
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+SLICE=${TB_SCHED_BASE_SLICE_NS:-500000}
+
+F=/sys/kernel/debug/sched/base_slice_ns
+
+i=0
+while [ ! -w "$F" ] && [ "$i" -lt 50 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+if [ ! -w "$F" ]; then
+    echo "tb-sched-latency: $F 不可写（debugfs 未挂载？）" >&2
+    exit 1
+fi
+
+echo "$SLICE" > "$F"
+cur=$(cat "$F")
+if [ "$cur" != "$SLICE" ]; then
+    echo "tb-sched-latency: 写入未生效（读到 $cur，期望 $SLICE）" >&2
+    exit 1
+fi
+echo "tb-sched-latency: base_slice_ns=$cur"

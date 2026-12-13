@@ -1,0 +1,22 @@
+#%PAM-1.0
+# 2026-11-19 开机提速：本文件遮蔽 /usr/lib/pam.d/gdm-autologin（gdm 51.1.1-1），
+# 相比包内版本去掉了 session 阶段的两行 keyring 解锁模块。
+# 依据：自动登录拿不到口令，gkr-pam 每次开机都 "couldn't unlock the login
+# keyring"（2026-11-19 查 journal：自动登录 9 次全败，唯一成功是 gdm-password
+# 手动登录），却要白等 keyring 守护进程 ~10s（socket 45.8s 就绪、守护进程
+# ~56s 才激活）。去掉后守护进程由会话内首次访问按需 socket 激活，功能不变。
+# 回滚：rm /etc/pam.d/gdm-autologin（自动回到包内版本）。
+
+auth       required                    pam_shells.so
+auth       requisite                   pam_nologin.so
+auth       optional                    pam_permit.so
+auth       required                    pam_env.so
+auth       [success=ok default=1]      pam_gdm.so
+-auth      optional                    pam_gnome_keyring.so
+-auth      optional                    pam_oo7.so
+
+account    include                     system-local-login
+
+password   required                    pam_deny.so
+
+session    include                     system-local-login

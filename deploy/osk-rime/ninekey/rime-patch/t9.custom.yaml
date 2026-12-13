@@ -1,0 +1,10 @@
+# ibus-rime cannot use t9_processor (the plugin that ships with Hamster /
+# 元书 frontends). librime silently skips unknown processors, so the preedit
+# would show raw digits. Restore readable Pinyin with the bundled Lua filter.
+# NOTE: patch keys replace the whole list, so the stock filters must be kept.
+patch:
+  engine/filters:
+    - simplifier@emoji
+    - simplifier@traditionalize
+    - lua_filter@*t9_preedit
+    - uniquifier

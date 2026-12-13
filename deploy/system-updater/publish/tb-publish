@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""TB710FU One-Click Publisher for GitHub Releases Pacman Repo.
+
+Publishes standard Arch Linux ARM (.pkg.tar.zst) device packages and updates
+the [tb710fu] pacman repository hosted on:
+    https://github.com/deinthoedoka/tb710fu-update (release tag: repo-aarch64)
+
+Avoids GitHub Releases pitfalls automatically:
+  - Materializes real file copies for tb710fu.db & tb710fu.files (no symlinks)
+  - Rejects epoch colons (:) in pkgver so asset URLs never break pacman
+  - Preserves existing packages in the rolling repo-aarch64 release
+  - Supports patch directory packing, safe boot.img packing, PKGBUILD, and
+    pre-built .pkg.tar.zst files
+  - Works directly with curl + GitHub REST API (no gh CLI required, though
+    automatically picks up `gh auth token` if gh is installed)
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DEFAULT_OWNER = "deinthoedoka"
+DEFAULT_REPO = "tb710fu-update"
+DEFAULT_TAG = "repo-aarch64"
+DEFAULT_DB = "tb710fu"
+
+PHASE_TITLES = {
+    0: "更新器自升级",
+    10: "底层引导升级",
+    20: "内核驱动与设备树",
+    30: "功能与性能优化",
+}
+
+CATEGORY_DEFAULT_PHASE = {
+    "updater": 0,
+    "boot": 10,
+    "drivers": 20,
+    "features": 30,
+}
+
+CACHE_ROOT = Path.home() / ".cache" / "tb710fu-publish"
+CONFIG_DIR = Path.home() / ".config" / "tb710fu"
+TOKEN_FILE = CONFIG_DIR / "github_token"
+ANDROID_BOOT_MAGIC = b"ANDROID!"
+
+
+def run(cmd: list[str], cwd: Path | None = None, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=capture,
+        text=True,
+        check=check,
+    )
+
+
+def get_github_token() -> str:
+    env_tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if env_tok and env_tok.strip():
+        return env_tok.strip()
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    if shutil.which("gh"):
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    raise RuntimeError(
+        "未找到 GitHub Token。\n"
+        f"请设置环境变量 GITHUB_TOKEN，或把带 repo 权限的 PAT 写入 {TOKEN_FILE} (chmod 600)。"
+    )
+
+
+def gh_api(method: str, url: str, token: str, json_body: dict | None = None,
+           upload_file: Path | None = None, content_type: str = "application/octet-stream") -> tuple[int, str]:
+    with tempfile.NamedTemporaryFile(delete=False) as tmp_out:
+        out_path = tmp_out.name
+    try:
+        cmd = [
+            "curl", "-sS", "-L",
+            "-X", method,
+            "-o", out_path,
+            "-w", "%{http_code}",
+            "-H", f"Authorization: Bearer {token}",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "X-GitHub-Api-Version: 2022-11-28",
+            "-H", "User-Agent: tb710fu-publish/1.0",
+        ]
+        body_tmp = None
+        if json_body is not None:
+            cmd += ["-H", "Content-Type: application/json"]
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+                json.dump(json_body, tf, ensure_ascii=False)
+                body_tmp = tf.name
+            cmd += ["--data-binary", f"@{body_tmp}"]
+        elif upload_file is not None:
+            cmd += ["-H", f"Content-Type: {content_type}", "--data-binary", f"@{upload_file}"]
+
+        cmd.append(url)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if body_tmp:
+            os.unlink(body_tmp)
+        code = int(r.stdout.strip() or "0")
+        body = Path(out_path).read_text(encoding="utf-8", errors="replace")
+        return code, body
+    finally:
+        if os.path.exists(out_path):
+            os.unlink(out_path)
+
+
+def validate_pkgver(ver: str) -> str:
+    if ":" in ver:
+        raise ValueError(
+            f"版本号 '{ver}' 包含冒号 (epoch)，GitHub Releases 会把 ':' 改写为 '.' 导致 pacman 404，请去掉冒号。"
+        )
+    if not re.fullmatch(r"[0-9A-Za-z._+]+-[0-9]+", ver):
+        if re.fullmatch(r"[0-9A-Za-z._+]+", ver):
+            return f"{ver}-1"
+        raise ValueError(f"非法 Arch 版本号: {ver}（示例: 2026.11.22-1）")
+    return ver
+
+
+def validate_pkgname(name: str) -> str:
+    if not re.fullmatch(r"[a-z0-9@._+-]+", name):
+        raise ValueError(f"非法包名: {name}（只能包含小写字母、数字和 - . _ +）")
+    return name
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_pkg_from_root(
+    stage_root: Path,
+    pkgname: str,
+    pkgver: str,
+    pkgdesc: str,
+    arch: str,
+    out_dir: Path,
+    depends: list[str] | None = None,
+    backup: list[str] | None = None,
+    install_script: str | None = None,
+    packager: str = "TB710FU Maintainer <tb710fu@local>",
+) -> Path:
+    """Create a fully valid Arch Linux .pkg.tar.zst on any host (x86_64/aarch64)."""
+    pkgname = validate_pkgname(pkgname)
+    pkgver = validate_pkgver(pkgver)
+    if arch not in ("aarch64", "any"):
+        raise ValueError(f"arch 仅支持 aarch64 或 any，收到: {arch}")
+
+    with tempfile.TemporaryDirectory(prefix="tb-pkg-") as td:
+        work = Path(td)
+        # Copy staged root files preserving permissions & symlinks
+        for item in stage_root.iterdir():
+            dst = work / item.name
+            if item.is_symlink():
+                os.symlink(os.readlink(item), dst)
+            elif item.is_dir():
+                shutil.copytree(item, dst, symlinks=True)
+            else:
+                shutil.copy2(item, dst)
+
+        # Compute installed size in bytes
+        total_size = 0
+        rel_entries: list[str] = []
+        for root_dir, dirs, files in os.walk(work):
+            dirs.sort()
+            files.sort()
+            rel_dir = Path(root_dir).relative_to(work)
+            if str(rel_dir) != ".":
+                rel_entries.append(str(rel_dir))
+            for fn in files:
+                fp = Path(root_dir) / fn
+                if not fp.is_symlink():
+                    total_size += fp.stat().st_size
+                rel_entries.append(str((rel_dir / fn) if str(rel_dir) != "." else Path(fn)))
+
+        builddate = int(time.time())
+        pkginfo_lines = [
+            f"pkgname = {pkgname}",
+            f"pkgbase = {pkgname}",
+            f"pkgver = {pkgver}",
+            f"pkgdesc = {pkgdesc}",
+            f"url = https://github.com/{DEFAULT_OWNER}/{DEFAULT_REPO}",
+            f"builddate = {builddate}",
+            f"packager = {packager}",
+            f"size = {total_size}",
+            f"arch = {arch}",
+        ]
+        for d in (depends or []):
+            pkginfo_lines.append(f"depend = {d}")
+        for b in (backup or []):
+            pkginfo_lines.append(f"backup = {b.lstrip('/')}")
+
+        (work / ".PKGINFO").write_text("\n".join(pkginfo_lines) + "\n", encoding="utf-8")
+
+        meta_files = [".PKGINFO"]
+        if install_script:
+            (work / ".INSTALL").write_text(install_script, encoding="utf-8")
+            os.chmod(work / ".INSTALL", 0o644)
+            meta_files.append(".INSTALL")
+
+        # Generate standard gzip-compressed .MTREE using bsdtar (normalized to root:root)
+        mtree_inputs = meta_files + rel_entries
+        mtree_cmd = [
+            "bsdtar", "-czf", ".MTREE",
+            "--format=mtree",
+            "--options=!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link",
+            "--no-recursion",
+            "--uid", "0", "--gid", "0",
+            "--uname", "root", "--gname", "root",
+            "--null", "--files-from", "-",
+        ]
+        p = subprocess.run(
+            mtree_cmd,
+            cwd=str(work),
+            input=("\0".join(mtree_inputs) + "\0").encode("utf-8"),
+            capture_output=True,
+            check=True,
+        )
+        _ = p
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pkg_filename = f"{pkgname}-{pkgver}-{arch}.pkg.tar.zst"
+        out_pkg = out_dir / pkg_filename
+
+        # Pack with bsdtar -> zstd, metadata first (standard Arch package layout, normalized to root:root)
+        tar_inputs = [".PKGINFO", ".MTREE"] + ([".INSTALL"] if install_script else []) + rel_entries
+        tar_proc = subprocess.Popen(
+            [
+                "bsdtar", "-cf", "-",
+                "--no-recursion",
+                "--uid", "0", "--gid", "0",
+                "--uname", "root", "--gname", "root",
+                "--null", "--files-from", "-",
+            ],
+            cwd=str(work),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        zstd_proc = subprocess.Popen(
+            ["zstd", "-T0", "-10", "-q", "-f", "-o", str(out_pkg)],
+            stdin=tar_proc.stdout,
+        )
+        assert tar_proc.stdin is not None
+        assert tar_proc.stdout is not None
+        tar_proc.stdout.close()
+        tar_proc.stdin.write(("\0".join(tar_inputs) + "\0").encode("utf-8"))
+        tar_proc.stdin.close()
+        rc1 = tar_proc.wait()
+        rc2 = zstd_proc.wait()
+        if rc1 != 0 or rc2 != 0:
+            raise RuntimeError(f"打包失败 (bsdtar={rc1}, zstd={rc2})")
+
+    print(f"[pack] 已生成标准包: {out_pkg} ({out_pkg.stat().st_size // 1024} KiB)")
+    return out_pkg
+
+
+def parse_pkg_metadata(pkg_path: Path) -> dict[str, str]:
+    r = subprocess.run(
+        ["bsdtar", "-xOf", str(pkg_path), ".PKGINFO"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    meta: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def ensure_release(owner: str, repo: str, tag: str, token: str, title: str, body: str) -> dict:
+    url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+    code, resp = gh_api("GET", url, token)
+    if code == 200:
+        return json.loads(resp)
+    if code != 404:
+        raise RuntimeError(f"查询 GitHub Release 失败 (HTTP {code}): {resp[:300]}")
+
+    # Make sure repo has at least one commit/branch if completely empty
+    create_url = f"https://api.github.com/repos/{owner}/{repo}/releases"
+    payload = {
+        "tag_name": tag,
+        "name": title,
+        "body": body,
+        "draft": False,
+        "prerelease": False,
+    }
+    code2, resp2 = gh_api("POST", create_url, token, json_body=payload)
+    if code2 == 422 and "Repository is empty" in resp2:
+        print("[github] 检测到仓库为空，正在自动初始化 README.md 到 main 分支…")
+        import base64
+        readme = (
+            "# TB710FU Arch Linux ARM Update Repository\n\n"
+            "Signed/isolated Arch Linux ARM pacman repository hosted on GitHub Releases (`repo-aarch64`).\n"
+        )
+        put_url = f"https://api.github.com/repos/{owner}/{repo}/contents/README.md"
+        c_init, r_init = gh_api(
+            "PUT",
+            put_url,
+            token,
+            json_body={
+                "message": "Initialize tb710fu-update repository",
+                "content": base64.b64encode(readme.encode("utf-8")).decode("ascii"),
+            },
+        )
+        if c_init not in (200, 201):
+            raise RuntimeError(f"初始化空仓库失败 (HTTP {c_init}): {r_init[:300]}")
+        code2, resp2 = gh_api("POST", create_url, token, json_body=payload)
+
+    if code2 not in (200, 201):
+        raise RuntimeError(f"创建 Release '{tag}' 失败 (HTTP {code2}): {resp2[:400]}")
+    print(f"[github] 已创建 Release: {tag}")
+    return json.loads(resp2)
+
+
+def upload_asset(owner: str, repo: str, release: dict, file_path: Path, token: str) -> None:
+    name = file_path.name
+    # Delete existing asset with same filename first
+    for asset in release.get("assets", []):
+        if asset.get("name") == name:
+            del_url = f"https://api.github.com/repos/{owner}/{repo}/releases/assets/{asset['id']}"
+            gh_api("DELETE", del_url, token)
+
+    upload_tmpl = release["upload_url"].split("{", 1)[0]
+    up_url = f"{upload_tmpl}?name={name}"
+    code, resp = gh_api("POST", up_url, token, upload_file=file_path)
+    if code not in (200, 201):
+        raise RuntimeError(f"上传附件 {name} 失败 (HTTP {code}): {resp[:300]}")
+    print(f"[upload] ✓ {name} ({file_path.stat().st_size // 1024} KiB)")
+
+
+def sync_repo_and_upload(
+    new_pkgs: list[Path],
+    repo_dir: Path,
+    owner: str,
+    repo: str,
+    tag: str,
+    db_name: str,
+    gpg_key: str | None,
+    changelog: str,
+    pkg_notes: dict[str, dict],
+    no_upload: bool,
+    release_tag: str | None,
+) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    token = None if no_upload else get_github_token()
+    release = None
+
+    if not no_upload:
+        assert token is not None
+        release = ensure_release(
+            owner, repo, tag, token,
+            title="TB710FU Arch Linux ARM Pacman Repository (aarch64)",
+            body="Rolling pacman repository for TB710FU device patches & kernel updates.\n\n"
+                 "Managed automatically by `tb-publish`.",
+        )
+        # Pull existing db & release json if local cache is empty
+        for asset in release.get("assets", []):
+            aname = asset["name"]
+            if aname in (f"{db_name}.db.tar.gz", f"{db_name}.files.tar.gz", "tb710fu-release.json"):
+                dst = repo_dir / aname
+                # Always refresh from the remote release. A stale local db left
+                # behind by an earlier run would otherwise shadow the real index
+                # and silently drop every package added in previous releases.
+                dl_url = asset["browser_download_url"]
+                print(f"[sync] 拉取远端现有索引: {aname}")
+                run(["curl", "-sSL", "-o", str(dst), dl_url])
+
+    # Copy new packages into repo_dir & check no colons
+    copied_pkgs: list[Path] = []
+    for p in new_pkgs:
+        if ":" in p.name:
+            raise ValueError(f"包文件名含冒号，无法上传 GitHub Releases: {p.name}")
+        dst = repo_dir / p.name
+        if p.resolve() != dst.resolve():
+            shutil.copy2(p, dst)
+        copied_pkgs.append(dst)
+
+    # Optionally GPG sign each new package
+    signed_files: list[Path] = []
+    if gpg_key:
+        for p in copied_pkgs:
+            sig = Path(str(p) + ".sig")
+            sig.unlink(missing_ok=True)
+            run(["gpg", "--batch", "--yes", "--detach-sign", "--local-user", gpg_key, "-o", str(sig), str(p)])
+            signed_files.append(sig)
+
+    # Run repo-add to update pacman database
+    db_tar = repo_dir / f"{db_name}.db.tar.gz"
+    cmd = ["repo-add"]
+    if gpg_key:
+        cmd += ["--sign", "--key", gpg_key]
+    cmd += [str(db_tar)] + [str(p) for p in copied_pkgs]
+    print(f"[repo-add] 更新仓库索引 {db_tar.name} …")
+    run(cmd)
+
+    # CRITICAL: GitHub Releases does NOT support symlinks.
+    # Replace tb710fu.db / tb710fu.files symlinks with regular copies!
+    db_files_to_upload: list[Path] = []
+    for base in (f"{db_name}.db", f"{db_name}.files"):
+        tar_p = repo_dir / f"{base}.tar.gz"
+        plain_p = repo_dir / base
+        if plain_p.is_symlink() or plain_p.exists():
+            plain_p.unlink()
+        shutil.copy2(tar_p, plain_p)
+        db_files_to_upload += [tar_p, plain_p]
+        tar_sig = repo_dir / f"{base}.tar.gz.sig"
+        plain_sig = repo_dir / f"{base}.sig"
+        if tar_sig.exists():
+            if plain_sig.is_symlink() or plain_sig.exists():
+                plain_sig.unlink()
+            shutil.copy2(tar_sig, plain_sig)
+            db_files_to_upload += [tar_sig, plain_sig]
+
+    # Update tb710fu-release.json metadata
+    meta_path = repo_dir / "tb710fu-release.json"
+    meta: dict = {"packages": {}}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {"packages": {}}
+    if not isinstance(meta.get("packages"), dict):
+        meta["packages"] = {}
+
+    for p in copied_pkgs:
+        pinfo = parse_pkg_metadata(p)
+        pname = pinfo.get("pkgname", p.stem)
+        entry = meta["packages"].get(pname, {})
+        entry["version"] = pinfo.get("pkgver", "")
+        entry["filename"] = p.name
+        entry["sha256"] = sha256_file(p)
+        entry["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        if pname in pkg_notes:
+            entry.update(pkg_notes[pname])
+        meta["packages"][pname] = entry
+
+    meta["published_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    if release_tag:
+        meta["release_tag"] = release_tag
+    if changelog:
+        meta["changelog"] = changelog
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if no_upload:
+        print(f"[done] 已生成本地仓库目录 (--no-upload): {repo_dir}")
+        return
+
+    assert token is not None and release is not None
+    to_upload = copied_pkgs + signed_files + db_files_to_upload + [meta_path]
+    print(f"[upload] 正在上传 {len(to_upload)} 个文件到 {owner}/{repo} ({tag}) …")
+    for f in to_upload:
+        upload_asset(owner, repo, release, f, token)
+
+    if release_tag:
+        pkg_lines = "\n".join(f"- `{p.name}`" for p in copied_pkgs)
+        body = (changelog.strip() + "\n\n" if changelog.strip() else "") + f"### 包含包\n{pkg_lines}\n"
+        ensure_release(owner, repo, release_tag, token, title=f"TB710FU Update {release_tag}", body=body)
+        print(f"[github] 已同步发布版本说明 Release: {release_tag}")
+
+    print(f"\n[done] 发布完成！平板端在 设置 -> 系统 -> 系统更新 点击「检查更新」即可拉取。")
+
+
+def _build_stage_meta(args: argparse.Namespace, default_reboot: bool = False) -> dict:
+    meta: dict = {}
+    if getattr(args, "notes", ""):
+        meta["notes"] = args.notes
+    elif getattr(args, "desc", ""):
+        meta["notes"] = args.desc
+
+    if getattr(args, "reboot_required", False) or default_reboot:
+        meta["reboot_required"] = True
+    elif hasattr(args, "reboot_required"):
+        meta["reboot_required"] = False
+
+    category = getattr(args, "category", "") or ""
+    phase = getattr(args, "phase", None)
+    if phase is None and category in CATEGORY_DEFAULT_PHASE:
+        phase = CATEGORY_DEFAULT_PHASE[category]
+    if phase is not None:
+        meta["phase"] = int(phase)
+    if category:
+        meta["category"] = category
+
+    phase_title = getattr(args, "phase_title", "") or ""
+    if not phase_title and phase is not None and int(phase) in PHASE_TITLES:
+        phase_title = PHASE_TITLES[int(phase)]
+    if phase_title:
+        meta["phase_title"] = phase_title
+
+    if getattr(args, "reboot_barrier", False):
+        meta["reboot_barrier"] = True
+        meta["reboot_required"] = True
+    elif getattr(args, "no_reboot_barrier", False):
+        meta["reboot_barrier"] = False
+
+    if getattr(args, "require_uefi", False):
+        meta["require_uefi"] = True
+    elif getattr(args, "no_require_uefi", False):
+        meta["require_uefi"] = False
+
+    return meta
+
+
+def cmd_patch(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"补丁根目录不存在: {root}")
+    install_script = Path(args.install).read_text(encoding="utf-8") if args.install else None
+    repo_dir = Path(args.repo_dir)
+    pkg = build_pkg_from_root(
+        stage_root=root,
+        pkgname=args.name,
+        pkgver=args.version,
+        pkgdesc=args.desc or f"TB710FU patch package {args.name}",
+        arch=args.arch,
+        out_dir=repo_dir,
+        depends=args.depend or [],
+        backup=args.backup or [],
+        install_script=install_script,
+    )
+    notes = {args.name: _build_stage_meta(args, default_reboot=False)}
+    sync_repo_and_upload(
+        [pkg], repo_dir, args.owner, args.repo, args.tag, args.db_name,
+        args.gpg_key, args.changelog or args.notes or "", notes,
+        args.no_upload, args.release_tag,
+    )
+    return 0
+
+
+def cmd_bootimg(args: argparse.Namespace) -> int:
+    img = Path(args.bootimg).resolve()
+    if not img.is_file():
+        raise FileNotFoundError(f"boot.img 不存在: {img}")
+    with open(img, "rb") as f:
+        magic = f.read(len(ANDROID_BOOT_MAGIC))
+    if magic != ANDROID_BOOT_MAGIC:
+        raise ValueError(f"文件不是合法的 Android boot.img (magic={magic!r})")
+    size = img.stat().st_size
+    if size > 100663296:
+        raise ValueError(f"boot.img 大小 ({size}) 超过 TB710FU boot 分区上限 96 MiB")
+
+    ver = validate_pkgver(args.version)
+    digest = sha256_file(img)
+    print(f"[bootimg] 校验通过: {img.name} ({size // (1024 * 1024)} MiB, SHA256={digest[:16]}...)")
+
+    with tempfile.TemporaryDirectory(prefix="tb-bootpkg-") as td:
+        stage = Path(td)
+        boot_dst_dir = stage / "usr" / "share" / "tb710fu" / "boot"
+        boot_dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(img, boot_dst_dir / "boot.img")
+        (boot_dst_dir / "boot.img.sha256").write_text(f"{digest}  boot.img\n", encoding="utf-8")
+
+        depmod_kver = ""
+        if args.modules:
+            mod_src = Path(args.modules).resolve()
+            if not mod_src.is_dir():
+                raise FileNotFoundError(f"模块目录不存在: {mod_src}")
+            depmod_kver = mod_src.name
+            mod_dst = stage / "usr" / "lib" / "modules" / depmod_kver
+            mod_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(mod_src, mod_dst, symlinks=True)
+
+        depmod_line = f'depmod -a "{depmod_kver}" || true\n' if depmod_kver else ""
+        install_script = f"""_flash_tb_boot() {{
+    {depmod_line}if [ -x /usr/local/libexec/tb-updater/flash-bootimg ]; then
+        /usr/local/libexec/tb-updater/flash-bootimg flash \\
+            /usr/share/tb710fu/boot/boot.img \\
+            --sha256 /usr/share/tb710fu/boot/boot.img.sha256 \\
+            --version "{ver}"
+    else
+        echo "[WARN] 未找到 /usr/local/libexec/tb-updater/flash-bootimg，跳过自动刷写" >&2
+        return 1
+    fi
+}}
+
+post_install() {{
+    _flash_tb_boot
+}}
+
+post_upgrade() {{
+    _flash_tb_boot
+}}
+"""
+        repo_dir = Path(args.repo_dir)
+        pkg = build_pkg_from_root(
+            stage_root=stage,
+            pkgname=args.name,
+            pkgver=ver,
+            pkgdesc=args.desc or f"TB710FU boot.img & kernel image ({ver})",
+            arch="aarch64",
+            out_dir=repo_dir,
+            install_script=install_script,
+        )
+
+    stage_meta = _build_stage_meta(args, default_reboot=True)
+    if "notes" not in stage_meta:
+        stage_meta["notes"] = f"boot.img 更新 ({ver})"
+    stage_meta.setdefault("phase", 10)
+    stage_meta.setdefault("category", "boot")
+    stage_meta.setdefault("phase_title", PHASE_TITLES[10])
+    stage_meta.setdefault("reboot_barrier", True)
+    notes = {args.name: stage_meta}
+    sync_repo_and_upload(
+        [pkg], repo_dir, args.owner, args.repo, args.tag, args.db_name,
+        args.gpg_key, args.changelog or args.notes or f"更新引导镜像 {ver}", notes,
+        args.no_upload, args.release_tag,
+    )
+    return 0
+
+
+def cmd_add_pkg(args: argparse.Namespace) -> int:
+    pkgs = [Path(p).resolve() for p in args.packages]
+    for p in pkgs:
+        if not p.is_file():
+            raise FileNotFoundError(f"包文件不存在: {p}")
+    repo_dir = Path(args.repo_dir)
+    stage_meta = _build_stage_meta(args, default_reboot=False)
+    notes: dict[str, dict] = {}
+    if stage_meta:
+        for p in pkgs:
+            pname = parse_pkg_metadata(p).get("pkgname", p.stem)
+            notes[pname] = dict(stage_meta)
+    sync_repo_and_upload(
+        pkgs, repo_dir, args.owner, args.repo, args.tag, args.db_name,
+        args.gpg_key, args.changelog or "", notes, args.no_upload, args.release_tag,
+    )
+    return 0
+
+
+def cmd_pkgbuild(args: argparse.Namespace) -> int:
+    pb_dir = Path(args.dir).resolve()
+    if not (pb_dir / "PKGBUILD").is_file():
+        raise FileNotFoundError(f"目录下未找到 PKGBUILD: {pb_dir}")
+    env = dict(os.environ, CARCH="aarch64", PKGEXT=".pkg.tar.zst")
+    subprocess.run(["makepkg", "-f", "--skippgpcheck"], cwd=str(pb_dir), env=env, check=True)
+    pkgs = sorted(pb_dir.glob("*.pkg.tar.zst"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not pkgs:
+        raise RuntimeError("makepkg 未产出 .pkg.tar.zst 文件")
+    repo_dir = Path(args.repo_dir)
+    sync_repo_and_upload(
+        [pkgs[0]], repo_dir, args.owner, args.repo, args.tag, args.db_name,
+        args.gpg_key, args.changelog or "", {}, args.no_upload, args.release_tag,
+    )
+    return 0
+
+
+def cmd_init_gpg(args: argparse.Namespace) -> int:
+    name = args.name
+    email = args.email
+    batch = f"""Key-Type: EDDSA
+Key-Curve: ed25519
+Name-Real: {name}
+Name-Email: {email}
+Expire-Date: 0
+%no-protection
+%commit
+"""
+    p = subprocess.run(["gpg", "--batch", "--gen-key"], input=batch, text=True, check=True)
+    _ = p
+    out = subprocess.check_output(["gpg", "--list-secret-keys", "--with-colons", email], text=True)
+    fpr = ""
+    for line in out.splitlines():
+        if line.startswith("fpr:"):
+            fpr = line.split(":")[9]
+            break
+    pub_out = CONFIG_DIR / "tb710fu-repo-pubkey.asc"
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    pub_ascii = subprocess.check_output(["gpg", "--armor", "--export", fpr], text=True)
+    pub_out.write_text(pub_ascii, encoding="utf-8")
+    print(f"已生成专用签名密钥: {fpr}")
+    print(f"公钥已导出到: {pub_out}")
+    print("\n下一步（开启 GPG 强校验时在平板执行）:")
+    print(f"  scp {pub_out} root@<tablet-ip>:/tmp/")
+    print("  ssh root@<tablet-ip> 'tb-updater-ctl trust-key /tmp/tb710fu-repo-pubkey.asc --require-sig'")
+    print(f"\n以后发版带上: --gpg-key {fpr}")
+    return 0
+
+
+def add_stage_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--phase", type=int, default=None, help="Staged rollout phase (0=updater, 10=boot, 20=drivers, 30=features)")
+    p.add_argument("--phase-title", default="", help="Human-readable phase title shown in updater")
+    p.add_argument("--category", default="", choices=["", "updater", "boot", "drivers", "features"], help="Update group category")
+    p.add_argument("--reboot-barrier", action="store_true", help="Require reboot before unlocking later phases")
+    p.add_argument("--no-reboot-barrier", action="store_true", help="Explicitly clear reboot_barrier")
+    p.add_argument("--require-uefi", action="store_true", help="Require native UEFI boot (/sys/firmware/efi) before unlocking")
+    p.add_argument("--no-require-uefi", action="store_true", help="Explicitly clear require_uefi")
+
+
+def add_common_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--owner", default=DEFAULT_OWNER)
+    p.add_argument("--repo", default=DEFAULT_REPO)
+    p.add_argument("--tag", default=DEFAULT_TAG)
+    p.add_argument("--db-name", default=DEFAULT_DB)
+    p.add_argument("--repo-dir", default=str(CACHE_ROOT / DEFAULT_TAG))
+    p.add_argument("--gpg-key", default=os.environ.get("TB_GPG_KEY", ""), help="Optional GPG key ID/fingerprint")
+    p.add_argument("--changelog", default="", help="Release notes shown in GNOME Settings")
+    p.add_argument("--release-tag", default="", help="Optional versioned GitHub Release tag (e.g. v2026.11.22)")
+    p.add_argument("--no-upload", action="store_true", help="Build repo locally without uploading to GitHub")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TB710FU One-Click Pacman Repo Publisher")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_patch = sub.add_parser("patch", help="Pack a staged root directory into .pkg.tar.zst and publish")
+    p_patch.add_argument("--name", required=True, help="Package name (e.g. tb710fu-edge-guard)")
+    p_patch.add_argument("--version", required=True, help="Version (e.g. 2026.11.22-1, no colons)")
+    p_patch.add_argument("--root", required=True, help="Directory mirroring target rootfs (e.g. contains usr/local/...)")
+    p_patch.add_argument("--desc", default="", help="Package description")
+    p_patch.add_argument("--notes", default="", help="Short update note shown in Settings")
+    p_patch.add_argument("--arch", default="aarch64", choices=["aarch64", "any"])
+    p_patch.add_argument("--install", default="", help="Optional Arch .install script path")
+    p_patch.add_argument("--depend", action="append", help="Optional runtime dependency")
+    p_patch.add_argument("--backup", action="append", help="Optional config file preserved on upgrade")
+    p_patch.add_argument("--reboot-required", action="store_true")
+    add_stage_args(p_patch)
+    add_common_args(p_patch)
+
+    p_boot = sub.add_parser("bootimg", help="Pack boot.img (+ optional modules) into tb710fu-boot package")
+    p_boot.add_argument("--bootimg", required=True, help="Path to AVB-signed Android boot.img")
+    p_boot.add_argument("--version", required=True, help="Version (e.g. 7.2.6.20261122-1)")
+    p_boot.add_argument("--name", default="tb710fu-boot", help="Package name (default: tb710fu-boot)")
+    p_boot.add_argument("--modules", default="", help="Optional /lib/modules/<kver> directory")
+    p_boot.add_argument("--desc", default="")
+    p_boot.add_argument("--notes", default="")
+    add_stage_args(p_boot)
+    add_common_args(p_boot)
+
+    p_add = sub.add_parser("add-pkg", help="Add pre-built .pkg.tar.zst file(s) and publish")
+    p_add.add_argument("packages", nargs="+", help="Path(s) to .pkg.tar.zst")
+    p_add.add_argument("--notes", default="", help="Optional update note for package(s)")
+    p_add.add_argument("--reboot-required", action="store_true")
+    add_stage_args(p_add)
+    add_common_args(p_add)
+
+    p_pb = sub.add_parser("pkgbuild", help="Build from a PKGBUILD directory and publish")
+    p_pb.add_argument("dir", help="Directory containing PKGBUILD")
+    add_common_args(p_pb)
+
+    p_gpg = sub.add_parser("init-gpg", help="Generate a dedicated ed25519 GPG key for signing [tb710fu]")
+    p_gpg.add_argument("--name", default="TB710FU Update Signing Key")
+    p_gpg.add_argument("--email", default="tb710fu-update@local")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "patch":
+            return cmd_patch(args)
+        if args.cmd == "bootimg":
+            return cmd_bootimg(args)
+        if args.cmd == "add-pkg":
+            return cmd_add_pkg(args)
+        if args.cmd == "pkgbuild":
+            return cmd_pkgbuild(args)
+        if args.cmd == "init-gpg":
+            return cmd_init_gpg(args)
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

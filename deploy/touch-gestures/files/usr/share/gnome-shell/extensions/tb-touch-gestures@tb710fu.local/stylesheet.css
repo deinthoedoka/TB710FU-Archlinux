@@ -1,0 +1,12 @@
+/* 返回手势的提示胶囊：从屏幕边缘滑进来的圆角箭头 */
+
+.tb-touch-back-indicator {
+    background-color: rgba(32, 32, 32, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 22px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.tb-touch-back-icon {
+    color: #ffffff;
+}

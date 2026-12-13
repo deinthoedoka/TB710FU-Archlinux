@@ -1,0 +1,43 @@
+#!/bin/sh
+# TB710FU: Asynchronous WCN7850 PCIe rebind worker triggered after s2idle resume.
+# Runs in its own transient systemd unit so it never blocks user.slice thaw / screen wake,
+# while serializing against tb-wifi-suspend pre-hook via flock.
+
+DEV="0000:01:00.0"
+DRV="/sys/bus/pci/drivers/ath12k_wifi7_pci"
+FLAG="/run/tb-wifi-unbound"
+LOCK="/run/tb-wifi-suspend.lock"
+
+exec 9>"$LOCK"
+flock -w 10 9 || {
+  logger -t tb-wifi-suspend "post-async: lock timeout, skipping bind"
+  exit 0
+}
+
+# Re-check under lock: if already bound (e.g. duplicate trigger), nothing to do.
+if [ -e "$DRV/$DEV" ]; then
+  rm -f "$FLAG"
+  exit 0
+fi
+
+# Only bind if we unbound it or the PCI device exists without a driver.
+if [ -f "$FLAG" ] || { [ -e "/sys/bus/pci/devices/$DEV" ] && [ ! -e "/sys/bus/pci/devices/$DEV/driver" ]; }; then
+  i=0
+  while [ "$i" -lt 12 ] && [ ! -e "/sys/bus/pci/devices/$DEV" ]; do
+    sleep 0.25
+    i=$((i + 1))
+  done
+  sleep 0.5
+  if [ -e "$DRV/bind" ] && echo "$DEV" > "$DRV/bind" 2>/dev/null; then
+    rm -f "$FLAG"
+    logger -t tb-wifi-suspend "post-async: bound $DEV"
+  else
+    logger -t tb-wifi-suspend "post-async: bind $DEV failed, falling back to module reload"
+    modprobe -r ath12k_wifi7 ath12k 2>/dev/null || true
+    sleep 1
+    modprobe ath12k_wifi7 2>/dev/null || true
+    rm -f "$FLAG"
+  fi
+fi
+
+exit 0

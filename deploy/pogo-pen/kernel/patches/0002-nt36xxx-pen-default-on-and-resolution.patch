@@ -1,0 +1,49 @@
+--- a/nt36xxx.c
++++ b/nt36xxx.c
+@@ -1441,6 +1441,10 @@
+ 
+ 	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
+ 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
++#if NVT_SUPPORT_PEN
++	if (ts->pen_support)
++		ts->pen_state = 1;
++#endif
+ 
+ 	ret = of_property_read_u32(np, "novatek,spi-rd-fast-addr",
+ 				   &SPI_RD_FAST_ADDR);
+@@ -2784,6 +2788,10 @@
+ 			     0, 0);
+ 	input_set_abs_params(ts->pen_input_dev, ABS_Y, 0,
+ 			     PEN_MAX_HEIGHT, 0, 0);
++	/* TB710FU 12.7" 16:10 panel (273.5 x 171 mm): 32000x20000 -> 117 units/mm.
++	 * libinput requires ABS_X/ABS_Y resolution to accept a tablet tool device. */
++	input_abs_set_res(ts->pen_input_dev, ABS_X, 117);
++	input_abs_set_res(ts->pen_input_dev, ABS_Y, 117);
+ 	input_set_abs_params(ts->pen_input_dev, ABS_PRESSURE, 0,
+ 			     PEN_PRESSURE_MAX, 0, 0);
+ 	input_set_abs_params(ts->pen_input_dev, ABS_DISTANCE, 0,
+@@ -3246,7 +3254,11 @@
+ #if NVT_CUST_PROC_CMD
+ 	ts->edge_reject_state = 0;
+ 	ts->game_mode_state = 0;
++#if NVT_SUPPORT_PEN
++	ts->pen_state = ts->pen_support ? 1 : 0;
++#else
+ 	ts->pen_state = 0;
++#endif
+ #if NVT_DPR_SWITCH
+ 	ts->fw_pen_state = 0;
+ #endif
+--- a/nt36xxx_fw_update.c
++++ b/nt36xxx_fw_update.c
+@@ -921,8 +921,8 @@
+ /* Kirby code for KIRBYU-960 by liaoxg1 at 2024/4/26 end */
+ 	mutex_unlock(&ts->lock);
+ #if NVT_SUPPORT_PEN
+-	if(ts->probe_state == 1){
+-		nvt_support_pen_set(0);
++	if (ts->probe_state == 1) {
++		nvt_support_pen_set(ts->pen_state);
+ 		ts->probe_state = 0;
+ 	}
+ #endif

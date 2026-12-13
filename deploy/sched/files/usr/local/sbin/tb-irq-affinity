@@ -1,0 +1,48 @@
+#!/bin/sh
+# TB710FU: keep high-frequency IRQs off the only little core (cpu0).
+#
+# This SoC is a cut-down Snapdragon 8 Gen 3: firmware refuses to boot cpu1/2
+# (PSCI cpu_on -> -22), leaving 1 little (cpu0, cap 216) + 4 mid (cpu3-6,
+# cap 803) + 1 prime (cpu7, cap 1024). With the little cluster reduced from
+# two cores to one, everything piled on cpu0: EAS packs small tasks there
+# AND the hottest interrupts fired there (boot-2026-11-17 counters:
+# apps_rsc 3.3M, arm-smmu-context-fault 2.8M, ufshcd 662k, all on cpu0).
+# Moving the busy-but-not-latency-critical IRQs to the mid cluster frees
+# the little core for the packing workload EAS wants it for.
+#
+# Deliberately NOT moved:
+#   apps_rsc      - rpmh voting path for cpufreq/bus clocks, latency
+#                   sensitive; moving it risks clock-vote delays.
+#   arch_mem_timer / pmic_pwrkey - per-cpu / wake latency paths.
+#   anything under ~100k counts - not worth touching.
+# The SMMU context-fault flood itself is a separate driver bug; migrating
+# its IRQ only halves the cpu0 cost, the root cause is tracked separately.
+
+TARGET=3-6
+
+find_irqs() {
+    awk -v pat="$1" '$0 ~ pat { sub(":.*", "", $1); print $1 }' /proc/interrupts
+}
+
+move() {
+    irq=$1
+    name=$2
+    aff="/proc/irq/$irq/smp_affinity_list"
+    if [ ! -e "$aff" ]; then
+        logger -t tb-irq-affinity "irq $irq ($name): no affinity file, skip"
+        return
+    fi
+    cur=$(cat "$aff" 2>/dev/null)
+    [ "$cur" = "$TARGET" ] && return  # idempotent, also skips managed irqs already set
+    if printf '%s\n' "$TARGET" > "$aff" 2>/dev/null; then
+        logger -t tb-irq-affinity "irq $irq ($name): $cur -> $TARGET"
+    else
+        logger -t tb-irq-affinity "irq $irq ($name): FAILED (managed or per-cpu irq?), keeping $cur"
+    fi
+}
+
+for n in $(find_irqs 'arm-smmu-context-fault'); do move "$n" arm-smmu-context-fault; done
+for n in $(find_irqs 'ufshcd');                   do move "$n" ufshcd; done
+for n in $(find_irqs 'smp2p-adsp');               do move "$n" smp2p-adsp; done
+
+exit 0

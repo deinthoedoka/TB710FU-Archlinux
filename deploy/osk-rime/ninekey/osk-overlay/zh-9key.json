@@ -1,0 +1,58 @@
+{
+  "levels": [
+    {
+      "level": "default",
+      "mode": "default",
+      "rows": [
+        [
+          {"label": "1", "strings": ["1", "，", "。", "？", "！"]},
+          {"label": "2abc", "strings": ["2", "a", "b", "c"]},
+          {"label": "3def", "strings": ["3", "d", "e", "f"]}
+        ],
+        [
+          {"label": "4ghi", "strings": ["4", "g", "h", "i"]},
+          {"label": "5jkl", "strings": ["5", "j", "k", "l"]},
+          {"label": "6mno", "strings": ["6", "m", "n", "o"]}
+        ],
+        [
+          {"label": "7pqrs", "strings": ["7", "p", "q", "r", "s"]},
+          {"label": "8tuv", "strings": ["8", "t", "u", "v"]},
+          {"label": "9wxyz", "strings": ["9", "w", "x", "y", "z"]}
+        ],
+        [
+          {"action": "levelSwitch", "label": "符", "level": "symbols", "width": 0.5},
+          {"strings": [" "], "width": 1.5},
+          {"action": "delete", "iconName": "osk-delete-symbolic", "width": 0.5},
+          {"iconName": "osk-enter-symbolic", "keyval": "0xff0d", "width": 0.5}
+        ]
+      ]
+    },
+    {
+      "level": "symbols",
+      "mode": "locked",
+      "rows": [
+        [
+          {"strings": ["，", "、"], "label": "，"},
+          {"strings": ["。"], "label": "。"},
+          {"strings": ["？", "！"], "label": "？"}
+        ],
+        [
+          {"strings": ["：", "；"], "label": "："},
+          {"strings": ["…"], "label": "…"},
+          {"strings": ["—", "·"], "label": "—"}
+        ],
+        [
+          {"strings": ["「", "『", "《", "（"], "label": "「"},
+          {"strings": ["」", "』", "》", "）"], "label": "」"},
+          {"strings": ["“", "‘"], "label": "“"}
+        ],
+        [
+          {"action": "levelSwitch", "label": "ABC", "level": "default", "width": 0.5},
+          {"strings": [" "], "width": 1.5},
+          {"action": "delete", "iconName": "osk-delete-symbolic", "width": 0.5},
+          {"iconName": "osk-enter-symbolic", "keyval": "0xff0d", "width": 0.5}
+        ]
+      ]
+    }
+  ]
+}

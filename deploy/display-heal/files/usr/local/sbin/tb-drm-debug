@@ -1,0 +1,31 @@
+#!/bin/sh
+# TB710FU: temporary DRM debug window, to find why the first atomic commit of
+# a session is rejected with EINVAL.
+#
+# Evidence so far: gnome-shell logs
+#     Page flip failed: drmModeAtomicCommit: 无效的参数
+# a few seconds after the session starts; the panel is then prepared and the
+# backlight is on, but nothing is scanned out.  msm's atomic checks return
+# -EINVAL in several places (dpu_crtc_atomic_check: degamma LUT size, DSPP LUT
+# blocks, resource assignment) and each of them has a DRM_DEBUG_ATOMIC print.
+#
+# Enabling DRM_UT_KMS|DRM_UT_ATOMIC (0x14) from display-manager start for a
+# short window captures those prints.  The kernel log is copied to
+# /var/log/tb-drm-debug.log when the window closes.
+set -u
+
+DURATION=${1:-90}
+DBG=/sys/module/drm/parameters/debug
+LOG=/var/log/tb-drm-debug.log
+
+if [ ! -w "$DBG" ]; then
+    echo "tb-drm-debug: $DBG is not writable" >&2
+    exit 0
+fi
+
+echo "0x14" > "$DBG"
+sleep "$DURATION"
+echo "0" > "$DBG"
+
+journalctl -k -b --no-pager > "$LOG" 2>/dev/null
+echo "tb-drm-debug: window closed after ${DURATION}s, kernel log in $LOG"

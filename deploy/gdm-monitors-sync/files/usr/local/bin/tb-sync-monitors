@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+SRC="/home/alarm/.config/monitors.xml"
+DST="/etc/xdg/monitors.xml"
+TMP="/etc/xdg/.monitors.xml.tmp.$$"
+MODCONF="/etc/modprobe.d/tb-panel-fps.conf"
+MODTMP="/etc/modprobe.d/.tb-panel-fps.conf.tmp.$$"
+
+[ -f "$SRC" ] && [ -s "$SRC" ] || exit 0
+
+# Basic integrity check in case a partial write is ever observed
+grep -q "<monitors" "$SRC" && grep -q "</monitors>" "$SRC" || exit 0
+
+cleanup() {
+    rm -f "$TMP" "$MODTMP"
+}
+trap cleanup EXIT
+
+# 1. Sync monitors.xml to /etc/xdg/monitors.xml for GDM
+if [ ! -f "$DST" ] || ! cmp -s "$SRC" "$DST"; then
+    install -m 0644 -o root -g root "$SRC" "$TMP"
+    mv -f "$TMP" "$DST"
+fi
+
+# 2. Sync DSI-1 refresh rate to panel module preferred_fps for matching boot mode
+FPS=$(awk '
+  /<connector>DSI-1<\/connector>/ { in_dsi=1 }
+  in_dsi && /<rate>/ {
+    gsub(/.*<rate>|<\/rate>.*/, "")
+    r = int($0 + 0.5)
+    if (r == 60 || r == 90 || r == 120 || r == 144) {
+      print r
+      exit
+    }
+    in_dsi = 0
+  }
+' "$SRC")
+
+if [ -n "$FPS" ]; then
+    cat > "$MODTMP" << MODEOF
+# Managed by tb-sync-monitors — keep boot preferred_fps aligned with monitors.xml
+options panel_nt36532_wqhd_dual_dsi_dsc preferred_fps=$FPS
+MODEOF
+    chmod 0644 "$MODTMP"
+    if [ ! -f "$MODCONF" ] || ! cmp -s "$MODTMP" "$MODCONF"; then
+        mv -f "$MODTMP" "$MODCONF"
+    else
+        rm -f "$MODTMP"
+    fi
+fi
+
+trap - EXIT

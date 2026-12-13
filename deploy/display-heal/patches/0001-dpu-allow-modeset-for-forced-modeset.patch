@@ -1,0 +1,46 @@
+# TB710FU: let the DPU's forced modeset go through instead of failing the commit
+#
+# Apply in the kernel tree (7.2.6-tb710fu) with:
+#   patch -p1 < 0001-dpu-allow-modeset-for-forced-modeset.patch
+# then rebuild modules and replace msm.ko:
+#   PATH=<tree>/../tools:$PATH make LLVM=1 ARCH=arm64 M=drivers/gpu/drm/msm modules
+#   install -m644 drivers/gpu/drm/msm/msm.ko \
+#       /usr/lib/modules/7.2.6-tb710fu/kernel/drivers/gpu/drm/msm/msm.ko && depmod -a
+#
+# Verified 2026-11-19: with this, the session-start "Page flip failed:
+# drmModeAtomicCommit: 无效的参数" disappears and the CRTC GAMMA_LUT is applied.
+# It does NOT by itself fix the black screen (see README §6.8).
+#
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -506,9 +506,29 @@
+ 	struct drm_crtc *crtc;
+ 	int i;
+ 
+-	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++		bool needs_modeset = drm_atomic_crtc_needs_modeset(new_crtc_state);
++
+ 		dpu_crtc_check_mode_changed(old_crtc_state, new_crtc_state);
+ 
++		/*
++		 * dpu_crtc_check_mode_changed() can force a full modeset on an
++		 * update that userspace submitted without ALLOW_MODESET.  That
++		 * is what GNOME does at session start: the CRTC gamma LUT is
++		 * bundled with the first page flip, and because the DSPP only
++		 * joins the topology on a modeset the DPU marks the commit as
++		 * needing one.  The atomic core would then reject the whole
++		 * commit with -EINVAL, the compositor would lose both the color
++		 * update and the frame, and with a static scene nothing ever
++		 * repaints - the screen stays black until some other modeset
++		 * (e.g. a DPMS cycle) comes along.  Let the modeset the driver
++		 * requires go through instead of failing the commit.
++		 */
++		if (!needs_modeset &&
++		    drm_atomic_crtc_needs_modeset(new_crtc_state))
++			state->allow_modeset = true;
++	}
++
+ 	return 0;
+ }
+ 

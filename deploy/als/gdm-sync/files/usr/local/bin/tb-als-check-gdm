@@ -1,0 +1,58 @@
+#!/bin/sh
+# 清理 GDM greeter 的 dconf user-db 里被 GNOME Shell 崩溃保护写入的
+# disable-user-extensions=true。
+#
+# 背景：GDM greeter 用 XDG_CONFIG_HOME=/var/lib/gdm/seat0/config，
+# 其 dconf profile 是 "user-db:user / system-db:gdm"，user-db 优先级更高。
+# GNOME 的 org.gnome.Shell-disable-extensions.service 在检测到 shell 崩溃后
+# 会往 user-db 写 disable-user-extensions=true，把我们在 system-db:gdm 里
+# 启用的 tb-als@tb710fu 等扩展全部盖掉（表现为 GDM 登录界面亮度不自动调节）。
+#
+# 这个脚本用 gjs 按 GDM 自己的 XDG_CONFIG_HOME 精确 reset 该键，
+# 保留 user-db 里其他键不动。
+set -eu
+
+GDM_CONFIG_HOME="/var/lib/gdm/seat0/config"
+GDM_USER_DB="$GDM_CONFIG_HOME/dconf/user"
+
+log() { echo "tb-als-check-gdm: $*"; }
+
+if [ ! -f "$GDM_USER_DB" ]; then
+    log "no GDM user-db, nothing to do"
+    exit 0
+fi
+
+if ! grep -aq 'disable-user-extensions' "$GDM_USER_DB"; then
+    log "GDM user-db clean"
+    exit 0
+fi
+
+log "found disable-user-extensions in GDM user-db, backing up and resetting"
+cp -a "$GDM_USER_DB" "$GDM_USER_DB.bak-$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
+
+# gdm-greeter 是 systemd 动态用户（重启后 UID 会变），所以按名字查一次。
+GDM_USER="$(stat -c '%U' "$GDM_CONFIG_HOME" 2>/dev/null || true)"
+if [ -z "$GDM_USER" ] || [ "$GDM_USER" = "UNKNOWN" ]; then
+    # 没有 greeter 在跑时目录可能还属于上次的动态 UID，退回 nobody 无意义；
+    # 直接以 root 身份改文件属主也行，但 GDM 会自己重建。这里只是尽力而为。
+    log "cannot resolve GDM config owner, skipping"
+    exit 0
+fi
+
+su -s /bin/sh "$GDM_USER" -c \
+    "env XDG_CONFIG_HOME='$GDM_CONFIG_HOME' DCONF_PROFILE=gdm \
+         gjs -c 'const Gio = imports.gi.Gio; \
+                 const s = new Gio.Settings({schema_id: \"org.gnome.shell\"}); \
+                 s.reset(\"disable-user-extensions\"); \
+                 Gio.Settings.sync();'" >/dev/null 2>&1 || {
+    log "gjs reset failed, falling back to removing user-db"
+    rm -f "$GDM_USER_DB"
+    exit 0
+}
+
+if grep -aq 'disable-user-extensions' "$GDM_USER_DB" 2>/dev/null; then
+    log "reset did not take effect, removing user-db"
+    rm -f "$GDM_USER_DB"
+else
+    log "reset ok"
+fi

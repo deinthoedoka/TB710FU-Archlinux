@@ -1,0 +1,14 @@
+[Unit]
+Description=TB710FU double-tap wake/sleep gesture daemon
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb-gesture-wake
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=tb-gesture-wake
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

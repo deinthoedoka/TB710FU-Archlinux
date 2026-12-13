@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""TB710FU 皮套处理：合盖锁屏+挂起，开盖唤醒+亮屏（保持锁屏）。
+
+硬件：设备树独立节点 gpio-keys-cover（label = "tb-cover-lid"）将 GPIO66 绑定为
+      SW_LID（GPIO_ACTIVE_LOW | GPIO_PULL_UP，60ms 去抖，wakeup-source，
+      wakeup-event-action = EV_ACT_DEASSERTED）。
+      - 合盖：物理低电平 -> SW_LID = 1（逻辑 asserted）
+      - 开盖：物理高电平 -> SW_LID = 0（逻辑 deasserted），挂起时通过 PDC IRQ 109
+        唤醒 SoC。
+
+合盖：先熄屏 + 锁屏（优先 ScreenSaver.Lock 等锁屏动画完成，失败回退 loginctl），
+      延迟 1.0 秒确认皮套仍闭合后调用 login1 Suspend(False) 挂起系统；期间开盖则取消。
+开盖：取消待执行的挂起，恢复背光并通过 uinput 注入 KEY_WAKEUP，同时在
+      PrepareForSleep(False) 恢复时兜底检查皮套是否已打开，确保屏幕必亮。
+"""
+
+import fcntl
+import glob
+import os
+import pwd
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+    _signal_add = GLibUnix.signal_add
+except (ValueError, ImportError):
+    _signal_add = GLib.unix_signal_add
+
+LID_DEVICE_NAMES = ("tb-cover-lid", "gpio-keys-cover")
+LOCK_USER = "alarm"
+STARTUP_CLOSED_DELAY_MS = 15000
+SUSPEND_DELAY_MS = 1000
+WAKE_RECHECK_MS = 350
+
+BLANK_ON = b"0"
+BLANK_OFF = b"4"
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_SW = 0x05
+SW_LID = 0x00
+KEY_WAKEUP = 143
+
+INPUT_EVENT = struct.Struct("llHHi")
+EVENT_SIZE = INPUT_EVENT.size
+
+# EVIOCGSW(8) = _IOC(_IOC_READ, 'E', 0x1b, 8)
+EVIOCGSW_8 = 0x8008451B
+
+UI_DEV_SETUP = 0x405C5503
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_CREATE = 0x5501
+
+SCREENSAVER = "org.gnome.ScreenSaver"
+SCREENSAVER_PATH = "/org/gnome/ScreenSaver"
+SCREENSAVER_IFACE = "org.gnome.ScreenSaver"
+MUTTER_CONFIG = "org.gnome.Mutter.DisplayConfig"
+MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+
+
+def log(msg):
+    print(f"[tb-cover-daemon] {msg}", flush=True)
+
+
+def unwrap(value):
+    try:
+        if hasattr(value, "unpack"):
+            value = value.unpack()
+    except Exception:  # noqa: BLE001
+        pass
+    return value
+
+
+def backlight_path():
+    paths = sorted(glob.glob("/sys/class/backlight/*/bl_power"))
+    return paths[0] if paths else None
+
+
+def is_backlight_dark():
+    path = backlight_path()
+    if path is None:
+        return False
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            return f.read().strip() not in ("", "0")
+    except OSError:
+        return False
+
+
+def set_backlight(on):
+    """0 = 正常点亮，4 = 断电熄屏。"""
+    path = backlight_path()
+    if path is None:
+        log("没找到背光设备，跳过 bl_power")
+        return
+    try:
+        with open(path, "wb") as f:
+            f.write(BLANK_ON if on else BLANK_OFF)
+        log("背光 -> %s" % ("点亮" if on else "熄灭"))
+    except OSError as exc:
+        log("写 %s 失败: %s" % (path, exc))
+
+
+class Waker:
+    """只上报 KEY_WAKEUP 的 uinput 虚拟设备，把屏幕点亮但不触发解锁或 rfkill。"""
+
+    def __init__(self):
+        self.fd = None
+
+    def open(self):
+        if self.fd is not None:
+            return True
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            log("打开 /dev/uinput 失败: %s" % exc)
+            return False
+        setup = (struct.pack("HHHH", 0x03, 0x0001, 0x0001, 0x0001)
+                 + b"tb-cover-wake".ljust(80, b"\0")
+                 + struct.pack("I", 0))
+        try:
+            fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            fcntl.ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+        except OSError as exc:
+            log("创建 uinput 设备失败: %s" % exc)
+            os.close(fd)
+            return False
+        self.fd = fd
+        log("唤醒设备 tb-cover-wake 已就绪")
+        return True
+
+    def wake(self):
+        if self.fd is None and not self.open():
+            return
+        try:
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_KEY, KEY_WAKEUP, 1))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+            time.sleep(0.05)
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_KEY, KEY_WAKEUP, 0))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+            log("开盖：已注入 KEY_WAKEUP")
+        except OSError as exc:
+            log("注入 KEY_WAKEUP 失败: %s" % exc)
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+class SessionBus:
+    """root 守护进程连接图形会话用户的 session bus。"""
+
+    def __init__(self, system_bus):
+        self._system = system_bus
+        self._conn = None
+
+    def _find_graphical_uid(self):
+        try:
+            res = self._system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None, None, Gio.DBusCallFlags.NONE, 1000, None,
+            )
+            best = None
+            for _sid, uid, _name, _seat, obj_path in res.unpack()[0]:
+                try:
+                    info = self._system.call_sync(
+                        "org.freedesktop.login1", obj_path,
+                        PROPERTIES_IFACE, "GetAll",
+                        GLib.Variant("(s)", ["org.freedesktop.login1.Session"]),
+                        None, Gio.DBusCallFlags.NONE, 1000, None,
+                    )
+                    props = info.unpack()[0]
+                    if (unwrap(props.get("Class")) == "user"
+                            and unwrap(props.get("Active"))):
+                        best = uid
+                        if unwrap(props.get("Type")) in ("wayland", "x11"):
+                            return uid
+                except Exception:  # noqa: BLE001
+                    continue
+            return best
+        except Exception:  # noqa: BLE001
+            return None
+
+    def get(self):
+        if self._conn is not None:
+            return self._conn
+        uid = self._find_graphical_uid()
+        if uid is None:
+            try:
+                uid = pwd.getpwnam(LOCK_USER).pw_uid
+            except KeyError:
+                uid = 1000
+        gid = pwd.getpwuid(uid).pw_gid
+        orig_euid = os.geteuid()
+        orig_egid = os.getegid()
+        try:
+            if orig_euid == 0 and uid != 0:
+                os.setegid(gid)
+                os.seteuid(uid)
+            self._conn = Gio.DBusConnection.new_for_address_sync(
+                f"unix:path=/run/user/{uid}/bus",
+                (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                 | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION),
+                None, None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"session bus 连接失败 (uid {uid}): {exc}")
+            self._conn = None
+        finally:
+            if os.geteuid() != orig_euid:
+                os.seteuid(orig_euid)
+            if os.getegid() != orig_egid:
+                os.setegid(orig_egid)
+        return self._conn
+
+    def invalidate(self):
+        self._conn = None
+
+
+class CoverDaemon:
+    def __init__(self):
+        self._system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self._bus = SessionBus(self._system)
+        self._waker = Waker()
+        self._fd = None
+        self._watch_id = 0
+        self._reopen_timer = 0
+        self._suspend_timer = 0
+        self._startup_timer = 0
+        self._last_closed = None
+        self._suspended = False
+        self._gen = 0
+        self._loop = GLib.MainLoop()
+
+        self._system.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_prepare_for_sleep,
+        )
+        _signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._quit)
+        _signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._quit)
+
+    def _quit(self):
+        log("stopping")
+        self._close_device()
+        self._loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    # --- evdev discovery & state ----------------------------------------
+
+    def _find_lid_device(self):
+        for entry in sorted(os.listdir("/sys/class/input")):
+            if not entry.startswith("event"):
+                continue
+            try:
+                with open(f"/sys/class/input/{entry}/device/name",
+                          encoding="utf-8") as f:
+                    name = f.read().strip()
+            except OSError:
+                continue
+            if name in LID_DEVICE_NAMES:
+                return f"/dev/input/{entry}", name
+        return None, None
+
+    def _read_lid_closed(self):
+        if self._fd is None:
+            return None
+        buf = bytearray(8)
+        try:
+            fcntl.ioctl(self._fd, EVIOCGSW_8, buf, True)
+            return bool(buf[0] & (1 << SW_LID))
+        except OSError as exc:
+            log(f"EVIOCGSW 读取失败: {exc}")
+            return None
+
+    def _open_device(self):
+        path, name = self._find_lid_device()
+        if path is None:
+            return False
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as exc:
+            log(f"打开 {path} ({name}) 失败: {exc}")
+            return False
+        self._fd = fd
+        self._watch_id = GLib.io_add_watch(
+            fd, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self._on_readable
+        )
+        closed = self._read_lid_closed()
+        self._last_closed = closed
+        log(f"已绑定 {path} ({name})，当前皮套：{'闭合' if closed else '打开'}")
+        if closed is not None:
+            set_backlight(not closed)
+            if closed:
+                self._cancel_startup_timer()
+                self._startup_timer = GLib.timeout_add(
+                    STARTUP_CLOSED_DELAY_MS, self._on_startup_closed
+                )
+        return True
+
+    def _close_device(self):
+        if self._watch_id:
+            GLib.source_remove(self._watch_id)
+            self._watch_id = 0
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def _schedule_reopen(self):
+        if not self._reopen_timer:
+            self._reopen_timer = GLib.timeout_add_seconds(2, self._retry_open)
+
+    def _retry_open(self):
+        if self._fd is not None or self._open_device():
+            self._reopen_timer = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _on_readable(self, fd, condition):
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            log("皮套输入设备断开，准备重连")
+            self._close_device()
+            self._schedule_reopen()
+            return GLib.SOURCE_REMOVE
+        try:
+            data = os.read(fd, EVENT_SIZE * 32)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError as exc:
+            log(f"读取皮套事件失败: {exc}，重连")
+            self._close_device()
+            self._schedule_reopen()
+            return GLib.SOURCE_REMOVE
+
+        saw_lid = False
+        new_closed = self._last_closed
+        for offset in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+            _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(data, offset)
+            if ev_type == EV_SW and code == SW_LID:
+                saw_lid = True
+                new_closed = bool(value)
+
+        if saw_lid and new_closed != self._last_closed:
+            self._cancel_startup_timer()
+            self._last_closed = new_closed
+            if new_closed:
+                self._handle_close()
+            else:
+                self._handle_open()
+        return GLib.SOURCE_CONTINUE
+
+    # --- suspend / resume coordination ----------------------------------
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _sig, params):
+        going_to_sleep = params.unpack()[0]
+        if going_to_sleep:
+            self._suspended = True
+            self._cancel_suspend_timer()
+            self._cancel_startup_timer()
+            return
+        self._suspended = False
+        # 唤醒时检查实际皮套状态：若内核已在 s2idle 唤醒阶段消费了开盖边沿，
+        # 这里兜底确保背光和屏幕点亮。
+        closed = self._read_lid_closed()
+        if closed is False and (self._last_closed is True or is_backlight_dark()):
+            log("挂起唤醒检测到皮套已打开，确保亮屏")
+            self._last_closed = False
+            self._handle_open()
+        elif closed is not None:
+            self._last_closed = closed
+
+    def _cancel_suspend_timer(self):
+        if self._suspend_timer:
+            GLib.source_remove(self._suspend_timer)
+            self._suspend_timer = 0
+
+    def _cancel_startup_timer(self):
+        if self._startup_timer:
+            GLib.source_remove(self._startup_timer)
+            self._startup_timer = 0
+
+    def _on_startup_closed(self):
+        self._startup_timer = 0
+        if self._read_lid_closed() is True:
+            log("启动时皮套仍处于闭合状态，锁屏并挂起")
+            self._handle_close()
+        return GLib.SOURCE_REMOVE
+
+    # --- close / open handlers ------------------------------------------
+
+    def _handle_close(self):
+        self._gen += 1
+        gen = self._gen
+        self._cancel_suspend_timer()
+        log("皮套闭合 -> 锁屏 + 延迟挂起")
+        self._lock_then_schedule_suspend(gen)
+
+    def _handle_open(self):
+        self._gen += 1
+        self._cancel_suspend_timer()
+        log("皮套打开 -> 亮屏")
+        set_backlight(True)
+        self._waker.wake()
+        GLib.timeout_add(WAKE_RECHECK_MS, self._ensure_panel_on, self._gen)
+
+    def _ensure_panel_on(self, gen):
+        if gen != self._gen or self._last_closed is True:
+            return GLib.SOURCE_REMOVE
+        conn = self._bus.get()
+        if conn is not None:
+            try:
+                res = conn.call_sync(
+                    MUTTER_CONFIG, MUTTER_PATH, PROPERTIES_IFACE, "Get",
+                    GLib.Variant("(ss)", [MUTTER_CONFIG, "PowerSaveMode"]),
+                    None, Gio.DBusCallFlags.NONE, 1000, None,
+                )
+                psm = unwrap(res.unpack()[0])
+                if psm != 0:
+                    log(f"开盖后 PowerSaveMode={psm}，强制置 0")
+                    conn.call_sync(
+                        MUTTER_CONFIG, MUTTER_PATH, PROPERTIES_IFACE, "Set",
+                        GLib.Variant("(ssv)", [
+                            MUTTER_CONFIG, "PowerSaveMode", GLib.Variant("i", 0)
+                        ]),
+                        None, Gio.DBusCallFlags.NONE, 1500, None,
+                    )
+            except Exception:  # noqa: BLE001
+                self._bus.invalidate()
+        return GLib.SOURCE_REMOVE
+
+    def _is_session_locked(self):
+        conn = self._bus.get()
+        if conn is not None:
+            try:
+                res = conn.call_sync(
+                    SCREENSAVER, SCREENSAVER_PATH, SCREENSAVER_IFACE,
+                    "GetActive", None, None, Gio.DBusCallFlags.NONE, 800, None,
+                )
+                if res.unpack()[0]:
+                    return True
+            except Exception:  # noqa: BLE001
+                self._bus.invalidate()
+        return False
+
+    def _lock_via_loginctl(self):
+        try:
+            subprocess.run(["loginctl", "lock-sessions"], check=False, timeout=5)
+            log("已通过 loginctl lock-sessions 锁屏")
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"loginctl 锁屏失败: {exc}")
+
+    def _lock_then_schedule_suspend(self, gen):
+        if self._is_session_locked():
+            set_backlight(False)
+            self._schedule_suspend(gen)
+            return
+        conn = self._bus.get()
+        if conn is None:
+            self._lock_via_loginctl()
+            set_backlight(False)
+            self._schedule_suspend(gen)
+            return
+        try:
+            conn.call(
+                SCREENSAVER, SCREENSAVER_PATH, SCREENSAVER_IFACE, "Lock",
+                None, None, Gio.DBusCallFlags.NONE, 800, None,
+                self._on_lock_done, gen,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"ScreenSaver.Lock 调用失败: {exc}")
+            self._bus.invalidate()
+            self._lock_via_loginctl()
+            set_backlight(False)
+            self._schedule_suspend(gen)
+
+    def _on_lock_done(self, connection, result, gen):
+        try:
+            connection.call_finish(result)
+            log("合盖：会话已锁屏")
+        except Exception as exc:  # noqa: BLE001
+            log(f"ScreenSaver.Lock 失败: {exc}")
+            self._lock_via_loginctl()
+        if gen != self._gen or self._last_closed is not True:
+            return
+        set_backlight(False)
+        self._schedule_suspend(gen)
+
+    def _schedule_suspend(self, gen):
+        self._cancel_suspend_timer()
+        self._suspend_timer = GLib.timeout_add(
+            SUSPEND_DELAY_MS, self._do_suspend, gen
+        )
+
+    def _do_suspend(self, gen):
+        self._suspend_timer = 0
+        if gen != self._gen or self._suspended:
+            return GLib.SOURCE_REMOVE
+        closed = self._read_lid_closed()
+        if closed is not True:
+            log("合盖延迟内已打开，取消挂起")
+            return GLib.SOURCE_REMOVE
+        log("皮套仍闭合 -> 请求系统挂起 (s2idle)")
+        try:
+            self._system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Suspend",
+                GLib.Variant("(b)", [False]),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"Suspend 调用失败（保留锁屏熄屏）: {exc}")
+        return GLib.SOURCE_REMOVE
+
+    def run(self):
+        self._waker.open()
+        if not self._open_device():
+            log("暂未找到 tb-cover-lid 输入设备，每 2 秒重试")
+            self._schedule_reopen()
+        self._loop.run()
+
+
+def main():
+    try:
+        CoverDaemon().run()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

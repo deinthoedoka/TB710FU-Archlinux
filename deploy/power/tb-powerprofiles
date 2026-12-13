@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""TB710FU 电源管理方案服务（power-profiles-daemon 兼容）。
+"""TB710FU 电源管理方案服务（power-profiles-daemon 兼容，方案 B 精细调优版）。
 
-为什么需要它：KDE 6.8 的 PowerDevil 只在 PPD 上报的 Driver 不是
-"placeholder" 时才显示"电源管理方案"。这块平板是骁龙 8650，内核没有
-ACPI platform_profile，PPD 只能退化成 placeholder（而且切换是空操作）。
-本服务接管 PPD 的 D-Bus 名字与接口，上报三个真实方案：
-
-  power-saver   节能：CPU 各簇最高频率砍到 50%，GPU 上限 422 MHz，暂停触摸抬频
-  balanced      平衡：CPU/GPU 全部放开，保留触摸抬频
-  performance   性能：全部放开，并把 CPU 各簇最低频率抬到最大值的 35%
+接管 PPD 的 D-Bus 名字与接口，上报三个真实方案：
+  power-saver   节能：CPU 甜点限频 + GPU 上限 500MHz + 轻量中核触摸加速（省电不卡）
+  balanced      平衡：按 EM 能效曲线甜点封顶（砍掉高压低效段）+ 中核甜点触摸加速
+  performance   性能：CPU/GPU 100% 全开 + 抬高中大核底频 + GPU 500MHz 起步/10ms 采样
+                + 禁 cpu3-7 深睡消除唤醒抖动 + base_slice=1.5ms + 暂停触摸加速互斥
 
 协议与 PPD 0.30 一致（org.freedesktop.UPower.PowerProfiles，同时保留
 net.hadess.PowerProfiles 旧名字）。切换结果写入 /var/lib/tb-powerprofiles/active，
-重启后沿用。
+运行态有效档位写入 /run/tb-powerprofiles/effective 供 tb-gpu-boost 读取。
 """
 import glob
 import os
@@ -46,14 +43,63 @@ CPU_DIR = "/sys/devices/system/cpu/cpufreq"
 GPU_NAME = "3d00000.gpu"
 STATE_DIR = "/var/lib/tb-powerprofiles"
 STATE_FILE = os.path.join(STATE_DIR, "active")
+RUN_DIR = "/run/tb-powerprofiles"
+EFFECTIVE_FILE = os.path.join(RUN_DIR, "effective")
 BOOST_UNIT = "tb-gpu-boost.service"
+BASE_SLICE_PATH = "/sys/kernel/debug/sched/base_slice_ns"
+PERF_IDLE_CPUS = (3, 4, 5, 6, 7)
+
 GPU_IDLE = 231000000
-GPU_SAVER_MAX = 422000000
 
 PROFILES = {
-    "power-saver": {"cpu_max": 0.50, "cpu_min": 0.0, "gpu_max": GPU_SAVER_MAX, "boost": False},
-    "balanced": {"cpu_max": 1.0, "cpu_min": 0.0, "gpu_max": None, "boost": True},
-    "performance": {"cpu_max": 1.0, "cpu_min": 0.35, "gpu_max": None, "boost": True},
+    "power-saver": {
+        "cpu_max": {
+            "policy0": 1574400,
+            "policy3": 1824000,
+            "policy5": 1824000,
+            "policy7": 1824000,
+        },
+        "cpu_min": {},
+        "rate_limit_us": 2000,
+        "gpu_min": GPU_IDLE,
+        "gpu_max": 500000000,
+        "gpu_poll_ms": 20,
+        "disable_deep_idle": False,
+        "base_slice_ns": 500000,
+        "boost": True,
+    },
+    "balanced": {
+        "cpu_max": {
+            "policy0": 1804800,
+            "policy3": 2515200,
+            "policy5": 2515200,
+            "policy7": 2438400,
+        },
+        "cpu_min": {},
+        "rate_limit_us": 1000,
+        "gpu_min": GPU_IDLE,
+        "gpu_max": 680000000,
+        "gpu_poll_ms": 20,
+        "disable_deep_idle": False,
+        "base_slice_ns": 500000,
+        "boost": True,
+    },
+    "performance": {
+        "cpu_max": {},  # 空字典表示全部放开到 cpuinfo_max_freq
+        "cpu_min": {
+            "policy0": 1132800,
+            "policy3": 1824000,
+            "policy5": 1824000,
+            "policy7": 1939200,
+        },
+        "rate_limit_us": 500,
+        "gpu_min": 500000000,
+        "gpu_max": None,  # None 表示放开到最高频（903 MHz）
+        "gpu_poll_ms": 10,
+        "disable_deep_idle": True,
+        "base_slice_ns": 1500000,
+        "boost": False,  # 游戏性能档暂停触摸加速，彻底避免 min_freq 互斥打架
+    },
 }
 PRIORITY = {"power-saver": 0, "balanced": 1, "performance": 2}
 
@@ -89,7 +135,7 @@ def write_int(path, value):
 
 
 def pick_freq(available, target, below):
-    """从 scaling_available_frequencies 里挑一个不超过/不低于 target 的档位。"""
+    """从可用频率列表里挑一个不超过/不低于 target 的档位。"""
     values = []
     for item in available.split():
         try:
@@ -104,71 +150,132 @@ def pick_freq(available, target, below):
     return min(values) if below else max(values)
 
 
+def find_gpu_dir():
+    for d in glob.glob("/sys/class/devfreq/*"):
+        if read_text(os.path.join(d, "name")) == GPU_NAME:
+            return d
+    return None
+
+
+def write_effective_mode(name):
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        tmp = EFFECTIVE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(name + "\n")
+        os.replace(tmp, EFFECTIVE_FILE)
+    except OSError as exc:
+        log("写入 %s 失败：%s" % (EFFECTIVE_FILE, exc))
+
+
 def apply_cpu(spec):
     policies = sorted(glob.glob(os.path.join(CPU_DIR, "policy*")))
     if not policies:
         log("找不到 cpufreq policy，跳过 CPU 调频")
         return
+    rate_limit = spec.get("rate_limit_us")
     for policy in policies:
+        pname = os.path.basename(policy)
         cpuinfo_max = read_int(os.path.join(policy, "cpuinfo_max_freq"))
         cpuinfo_min = read_int(os.path.join(policy, "cpuinfo_min_freq"))
         if not cpuinfo_max or not cpuinfo_min:
             continue
         available = read_text(os.path.join(policy, "scaling_available_frequencies"))
-        max_value = pick_freq(available, cpuinfo_max * spec["cpu_max"], below=True)
-        min_value = cpuinfo_min
-        if spec["cpu_min"] > 0:
-            min_value = pick_freq(available, cpuinfo_max * spec["cpu_min"], below=False)
+
+        target_max = spec["cpu_max"].get(pname)
+        if target_max is None:
+            max_value = cpuinfo_max
+        else:
+            max_value = pick_freq(available, target_max, below=True)
+
+        target_min = spec["cpu_min"].get(pname)
+        if target_min is None:
+            min_value = cpuinfo_min
+        else:
+            min_value = pick_freq(available, target_min, below=False)
+
         if max_value < cpuinfo_min:
             max_value = cpuinfo_min
         if min_value > max_value:
             min_value = cpuinfo_min
+
         # 先把下限放到底，再改上限，最后抬下限，任何时刻都满足 min <= max
         write_int(os.path.join(policy, "scaling_min_freq"), cpuinfo_min)
         write_int(os.path.join(policy, "scaling_max_freq"), max_value)
-        if min_value > cpuinfo_min:
-            write_int(os.path.join(policy, "scaling_min_freq"), min_value)
-        log("%s: max=%d min=%d" % (os.path.basename(policy), max_value, min_value))
+        write_int(os.path.join(policy, "scaling_min_freq"), min_value)
 
-
-def gpu_dir():
-    for dev in glob.glob("/sys/class/devfreq/*"):
-        try:
-            with open(os.path.join(dev, "name")) as f:
-                if f.read().strip() == GPU_NAME:
-                    return dev
-        except OSError:
-            continue
-    return None
+        if rate_limit is not None:
+            rl_path = os.path.join(policy, "schedutil", "rate_limit_us")
+            if os.path.exists(rl_path):
+                write_int(rl_path, rate_limit)
 
 
 def apply_gpu(spec):
-    dev = gpu_dir()
+    dev = find_gpu_dir()
     if not dev:
-        log("找不到 GPU devfreq 节点，跳过")
+        log("找不到 GPU devfreq 节点，跳过 GPU 调频")
         return
     available = read_text(os.path.join(dev, "available_frequencies"))
+    avail_vals = [int(x) for x in available.split() if x.isdigit()]
+    hw_max = max(avail_vals) if avail_vals else None
+    hw_min = min(avail_vals) if avail_vals else GPU_IDLE
+
     if spec["gpu_max"] is None:
-        max_value = max(int(v) for v in available.split()) if available else None
+        max_value = hw_max
     else:
         max_value = pick_freq(available, spec["gpu_max"], below=True)
-    cur_max = read_int(os.path.join(dev, "max_freq"))
-    if max_value is not None and cur_max != max_value:
-        # 降上限前先把 min 放到最低档，避免 min > max
-        write_int(os.path.join(dev, "min_freq"), GPU_IDLE)
+
+    target_min = spec.get("gpu_min", hw_min)
+    min_value = pick_freq(available, target_min, below=False) if available else target_min
+    if max_value is not None and min_value > max_value:
+        min_value = hw_min
+
+    # 先放到底，再设上限，最后抬下限，确保 min <= max
+    write_int(os.path.join(dev, "min_freq"), hw_min)
+    if max_value is not None:
         write_int(os.path.join(dev, "max_freq"), max_value)
-        log("GPU max=%d" % max_value)
-    elif max_value is None and spec["cpu_max"] == 1.0:
-        pass
+    write_int(os.path.join(dev, "min_freq"), min_value)
+
+    poll_ms = spec.get("gpu_poll_ms")
+    if poll_ms is not None:
+        write_int(os.path.join(dev, "polling_interval"), poll_ms)
+
+    log("GPU min=%d max=%s poll=%sms" % (min_value, max_value, poll_ms))
 
 
-def set_boost(enabled):
-    action = "start" if enabled else "stop"
+def apply_cpuidle(spec):
+    disable_val = 1 if spec.get("disable_deep_idle") else 0
+    for cpu in PERF_IDLE_CPUS:
+        path = "/sys/devices/system/cpu/cpu%d/cpuidle/state1/disable" % cpu
+        if os.path.exists(path):
+            write_int(path, disable_val)
+
+
+def apply_sched(spec):
+    slice_ns = spec.get("base_slice_ns")
+    if slice_ns is not None and os.path.exists(BASE_SLICE_PATH):
+        write_int(BASE_SLICE_PATH, slice_ns)
+
+
+def stop_boost():
     try:
-        subprocess.run(["systemctl", action, BOOST_UNIT], timeout=15,
+        subprocess.run(["systemctl", "stop", BOOST_UNIT], timeout=15,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        log("systemctl %s %s 失败：%s" % (action, BOOST_UNIT, exc))
+        log("systemctl stop %s 失败：%s" % (BOOST_UNIT, exc))
+
+
+def start_or_reload_boost():
+    try:
+        r = subprocess.run(["systemctl", "is-active", "--quiet", BOOST_UNIT], timeout=5)
+        if r.returncode == 0:
+            subprocess.run(["systemctl", "kill", "-s", "HUP", BOOST_UNIT], timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["systemctl", "start", BOOST_UNIT], timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("启动/重载 %s 失败：%s" % (BOOST_UNIT, exc))
 
 
 def system_shutting_down():
@@ -216,9 +323,17 @@ class Controller:
     def apply(self, name):
         spec = PROFILES[name]
         log("应用电源方案：%s" % name)
+        write_effective_mode(name)
+        # 关键时序：若目标档位不用 boost（如 performance），必须先停 boost
+        # 让它完成退出回滚，再写入性能档的 CPU/GPU 下限，避免被回滚覆盖。
+        if not spec["boost"]:
+            stop_boost()
         apply_cpu(spec)
         apply_gpu(spec)
-        set_boost(spec["boost"])
+        apply_cpuidle(spec)
+        apply_sched(spec)
+        if spec["boost"]:
+            start_or_reload_boost()
 
     # ---- D-Bus ----
     def profiles_variant(self):
@@ -381,10 +496,13 @@ def main():
         if not controller.stopping:
             controller.stopping = True
             log("收到退出信号，恢复平衡档频率")
+            write_effective_mode("balanced")
             apply_cpu(PROFILES["balanced"])
             apply_gpu(PROFILES["balanced"])
+            apply_cpuidle(PROFILES["balanced"])
+            apply_sched(PROFILES["balanced"])
             if not system_shutting_down():
-                set_boost(True)
+                start_or_reload_boost()
         loop.quit()
         return GLib.SOURCE_REMOVE
 

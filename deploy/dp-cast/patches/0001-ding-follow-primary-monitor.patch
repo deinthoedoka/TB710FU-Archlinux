@@ -1,0 +1,112 @@
+--- a/app/desktopManager.js
++++ b/app/desktopManager.js
+@@ -300,6 +300,7 @@
+     }
+ 
+     updateGridWindows(newdesktoplist) {
++        const oldPrimaryIndex = this._primaryIndex;
+         if ((newdesktoplist.length > 0) && ('primaryMonitor' in newdesktoplist[0])) {
+             this._primaryIndex = newdesktoplist[0].primaryMonitor;
+             console.log(`Primary screen is ${this._primaryIndex}`);
+@@ -326,7 +327,7 @@
+                         gridschanged.push(index);
+                 }
+             }
+-            if (gridschanged.length === 0)
++            if ((oldPrimaryIndex === this._primaryIndex) && (gridschanged.length === 0))
+                 return;
+         }
+         this._desktopList = newdesktoplist;
+@@ -1325,12 +1326,51 @@
+             this._addFilesToDesktop(this._fileList, Enums.StoredCoordinates.PRESERVE);
+     }
+ 
++    _getPrimaryDesktop() {
++        if (this._desktops.length === 0)
++            return null;
++        return this._desktops.find(d => d._monitor === this._primaryIndex) || this._desktops[0];
++    }
++
++    _findDesktopContaining(itemX, itemY) {
++        for (const desktop of this._desktops) {
++            if (desktop.getDistance(itemX, itemY) === 0)
++                return desktop;
++        }
++        for (const desktop of this._desktops) {
++            const desc = desktop._desktopDescription;
++            if (!desc)
++                continue;
++            if ((itemX >= desc.x) && (itemX < desc.x + desc.width) &&
++                (itemY >= desc.y) && (itemY < desc.y + desc.height))
++                return desktop;
++        }
++        return null;
++    }
++
++    _mapPointToPrimaryDesktop(itemX, itemY, srcDesktop, primaryDesktop) {
++        const srcDesc = srcDesktop._desktopDescription;
++        const priDesc = primaryDesktop._desktopDescription;
++        const relX = itemX - srcDesc.x;
++        const relY = itemY - srcDesc.y;
++        const minX = primaryDesktop._x;
++        const minY = primaryDesktop._y;
++        const maxX = primaryDesktop._x + Math.max(0, primaryDesktop._width - 1);
++        const maxY = primaryDesktop._y + Math.max(0, primaryDesktop._height - 1);
++        const mappedX = DesktopIconsUtil.clamp(Math.floor(priDesc.x + relX), minX, maxX);
++        const mappedY = DesktopIconsUtil.clamp(Math.floor(priDesc.y + relY), minY, maxY);
++        return [mappedX, mappedY];
++    }
++
+     _addFilesToDesktop(fileList, storeMode) {
+         if (this._desktops.length === 0)
+             return;
+ 
+         const outOfDesktops = [];
+         const notAssignedYet = [];
++        const primaryDesktop = this._getPrimaryDesktop();
++        const followPrimary = (storeMode === Enums.StoredCoordinates.PRESERVE) &&
++            (this._desktops.length > 1) && (primaryDesktop !== null);
+ 
+         // First, add those icons that fit in the current desktops
+         for (const fileItem of fileList) {
+@@ -1342,6 +1382,18 @@
+                 fileItem.dropCoordinates = null;
+ 
+             const [itemX, itemY] = fileItem.savedCoordinates;
++            if (followPrimary) {
++                const srcDesktop = this._findDesktopContaining(itemX, itemY);
++                if ((srcDesktop !== null) && (srcDesktop !== primaryDesktop)) {
++                    const [mappedX, mappedY] = this._mapPointToPrimaryDesktop(
++                        itemX, itemY, srcDesktop, primaryDesktop);
++                    if (primaryDesktop.getDistance(mappedX, mappedY) === 0) {
++                        primaryDesktop.addFileItemCloseTo(fileItem, mappedX, mappedY, storeMode);
++                        continue;
++                    }
++                }
++            }
++
+             let addedToDesktop = false;
+             for (const desktop of this._desktops) {
+                 if (desktop.getDistance(itemX, itemY) === 0) {
+@@ -1358,6 +1410,10 @@
+         for (const fileItem of outOfDesktops) {
+             let minDistance = -1;
+             const [itemX, itemY] = fileItem.savedCoordinates;
++            if (followPrimary && (primaryDesktop.getDistance(itemX, itemY) !== -1)) {
++                primaryDesktop.addFileItemCloseTo(fileItem, itemX, itemY, storeMode);
++                continue;
++            }
+             let newDesktop = null;
+             for (const desktop of this._desktops) {
+                 const distance = desktop.getDistance(itemX, itemY);
+@@ -1381,8 +1437,8 @@
+             let x, y;
+             if (fileItem.dropCoordinates === null) {
+                 if (this._primaryScreen !== null) {
+-                    x = this._primaryScreen.x;
+-                    y = this._primaryScreen.y;
++                    x = this._primaryScreen.x + (this._primaryScreen.windowMarginLeft || 0);
++                    y = this._primaryScreen.y + (this._primaryScreen.windowMarginTop || 0);
+                 } else {
+                     x = 0;
+                     y = 0;

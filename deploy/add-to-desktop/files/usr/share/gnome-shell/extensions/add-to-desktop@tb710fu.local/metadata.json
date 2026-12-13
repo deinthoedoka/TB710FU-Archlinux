@@ -1,0 +1,7 @@
+{
+  "uuid": "add-to-desktop@tb710fu.local",
+  "name": "TB710FU Add To Desktop",
+  "description": "应用图标长按/右键菜单加「添加到桌面/从桌面移除」开关：把 .desktop 拷进 ~/桌面，由 DING 渲染成启动器。GNOME 51 的 shell DND 不跨进程，拖拽建快捷方式机制上不存在，此为替代方案。",
+  "shell-version": ["51"],
+  "version": 2
+}

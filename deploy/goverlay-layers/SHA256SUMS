@@ -1,0 +1,6 @@
+79252bc7697e6fa123daf18ba3ad916174acc69ab388800270ca007f7440aa93  files/usr/bin/vksumi-toggle
+74fe2e65d94e2497ec04ed7b2b8ee9508f0115933733901953939fc07d268925  files/usr/lib/libvkbasalt.so
+6de7a11fc0717815691cd5f703346ddda74b9aedeec885a6f893cd0b54cf545b  files/usr/lib/libVkLayer_vksumi.so
+20dfcab9cd7b1197f3468a3c69fd57a015f6ff8f3f6c27723b1c3f4e5e3adcc8  files/usr/share/vkBasalt/vkBasalt.conf.example
+2f9d148f44c3d338027ac5d97eae80b3e0db477d719bda4bf13cbc6138c9127e  files/usr/share/vulkan/implicit_layer.d/vkBasalt.json
+850decb4253d83546cf93c20b996ed0b82c46aa231c6eeac8723118bc6b44c55  files/usr/share/vulkan/implicit_layer.d/vksumi.json

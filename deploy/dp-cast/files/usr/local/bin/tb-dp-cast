@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""TB710FU USB-C DisplayPort cast mode switcher (pad / mirror / extend / off)."""
+
+from __future__ import annotations
+
+import glob
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_PATH = Path.home() / ".config" / "tb-dp-cast.conf"
+VALID_MODES = ("pad", "mirror", "extend", "off")
+
+
+def read_mode() -> str:
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+        mode = str(data.get("mode", "mirror")).strip().lower()
+        if mode in VALID_MODES:
+            return mode
+    except Exception:
+        pass
+    return "mirror"
+
+
+def _sync_dexhid(mode: str) -> None:
+    if not shutil.which("dexhid"):
+        return
+    if mode == "pad":
+        subprocess.run(
+            ["systemctl", "--user", "start", "dexhid.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["dexhid", "set", "autostart", "on"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["dexhid", "resume"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.run(
+            ["dexhid", "release"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["dexhid", "set", "autostart", "off"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def write_mode(mode: str) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".conf.tmp")
+    tmp.write_text(json.dumps({"mode": mode}, indent=2) + "\n")
+    tmp.replace(CONFIG_PATH)
+    _sync_dexhid(mode)
+    active = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", "tb-dp-mirror.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if active.returncode == 0:
+        subprocess.run(
+            ["systemctl", "--user", "kill", "-s", "USR1", "tb-dp-mirror.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.run(
+            ["systemctl", "--user", "start", "tb-dp-mirror.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def show_status() -> int:
+    print(f"mode: {read_mode()} ({CONFIG_PATH})")
+    for unit in ("tb-dp-mirror.service", "dexhid.service"):
+        svc = subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            capture_output=True,
+            text=True,
+        )
+        print(f"{unit}: {svc.stdout.strip() or 'inactive'}")
+    if shutil.which("dexhid"):
+        st = subprocess.run(["dexhid", "status"], capture_output=True, text=True)
+        if st.returncode == 0 and st.stdout.strip():
+            print(f"dexhid: {st.stdout.strip()}")
+    for path in sorted(glob.glob("/sys/class/drm/card*-DP-*")):
+        p = Path(path)
+        name = p.name.split("-", 1)[1] if "-" in p.name else p.name
+        st = (p / "status").read_text().strip() if (p / "status").exists() else "?"
+        en = (p / "enabled").read_text().strip() if (p / "enabled").exists() else "?"
+        print(f"{name}: status={st} enabled={en}")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("status", "-s"):
+        return show_status()
+    cmd = sys.argv[1].lower()
+    if cmd in VALID_MODES:
+        write_mode(cmd)
+        print(f"tb-dp-cast: mode set to {cmd}")
+        return 0
+    if cmd == "on":
+        write_mode("pad")
+        print("tb-dp-cast: mode set to pad")
+        return 0
+    print("Usage: tb-dp-cast [status|pad|mirror|extend|off]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

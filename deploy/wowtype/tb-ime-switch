@@ -1,0 +1,126 @@
+#!/bin/bash
+# tb-ime-switch —— 管理 tablet 上的输入法组合（ibus + fcitx5/WowType 并存）
+#
+# ⚠️ 重要结论（2026-11-24 实测，别再走弯路）：
+#
+#   1. ibus 包**不能卸载**：gnome-shell 硬依赖它（pacman 依赖，不只是运行时）
+#      → `pacman -R ibus` 报 "removing ibus breaks dependency 'ibus' required by gnome-shell"
+#
+#   2. ibus-daemon **不能停**：GNOME Shell 的输入法客户端（含触屏屏幕键盘的候选条）
+#      走完整 IBus 协议（Engines 列表 / Panel 对象 / RegisterProperties）。
+#      fcitx5 的 ibusfrontend 是**残缺兼容层**：
+#        源码 `setEngine() { FCITX_UNUSED(engine); }`  ← 空实现
+#        源码 `getEngine() { return Variant(0); }`      ← 永远返回 0
+#      没有 Engines 属性、没有 Panel 对象 → GNOME 拿不到引擎、画不出候选。
+#      实测：SetEngine → GetEngine 仍是 0；ProcessKeyEvent 全返回 false；无 CommitText 信号。
+#      → **fcitx5 无法顶替 ibus 给 GNOME 供输入法**
+#
+#   3. mutter 51 只提供 zwp_text_input_manager_v3，没有 zwp_input_method_v1/v2
+#      → fcitx5 原生 Wayland 模式也不可用
+#
+#   所以唯一可行的架构是**并存**：
+#      ibus(libpinyin)  → 负责 GNOME 层：触屏屏幕键盘、系统输入法切换
+#      fcitx5(WowType)  → 负责外接键盘 + 显式 GTK_IM_MODULE=fcitx 的程序
+#
+# 用法：
+#   tb-ime-switch status     看状态
+#   tb-ime-switch wowtype    起 fcitx5（并存，ibus 不动）
+#   tb-ime-switch off        停 fcitx5（回到纯 ibus）
+#
+set -u
+
+UID_NUM=1000
+RT="/run/user/$UID_NUM"
+export XDG_RUNTIME_DIR="$RT"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
+
+as_user() { setpriv --reuid=$UID_NUM --regid=$UID_NUM --init-groups env \
+  HOME=/home/alarm USER=alarm LOGNAME=alarm \
+  XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+  XDG_CONFIG_HOME=/home/alarm/.config XDG_DATA_HOME=/home/alarm/.local/share \
+  "$@"; }
+
+gs() { as_user gsettings "$@"; }
+
+ibus_pid()  { pgrep -x ibus-daemon | head -1; }
+fcitx_pid() { pgrep -f '^/usr/bin/fcitx5' | head -1; }
+ibus_owner() { as_user busctl --user list 2>/dev/null \
+  | awk '$1=="org.freedesktop.IBus"{print $2}'; }
+
+FLOG=/home/alarm/.cache/fcitx5-tb.log
+mkdir -p /home/alarm/.cache 2>/dev/null
+
+state() {
+  echo "ibus-daemon   : $(ibus_pid || echo '未运行')"
+  echo "fcitx5        : $(fcitx_pid || echo '未运行')"
+  echo "IBus 名字持有 : $(ibus_owner || echo 无)"
+  echo "GNOME 输入源  : $(gs get org.gnome.desktop.input-sources sources 2>/dev/null)"
+  if [ -n "$(fcitx_pid)" ]; then
+    echo "fcitx5 当前 IM: $(as_user busctl --user call org.fcitx.Fcitx5 /controller \
+      org.fcitx.Fcitx.Controller1 CurrentInputMethod 2>/dev/null || echo 未知)"
+  fi
+}
+
+do_start() {
+  echo "==> 启动 fcitx5 + WowType（与 ibus 并存）"
+
+  if [ -z "$(ibus_pid)" ]; then
+    echo "⚠️  ibus-daemon 没在跑。GNOME 会没有输入法，先启动它："
+    as_user systemctl --user unmask --runtime org.freedesktop.IBus.session.GNOME.service 2>/dev/null
+    as_user setsid nohup ibus-daemon -drx --panel disable \
+      >/home/alarm/.cache/ibus-daemon.log 2>&1 </dev/null &
+    sleep 5
+    echo "   ibus-daemon: $(ibus_pid || echo '仍失败')"
+  fi
+
+  if [ -n "$(fcitx_pid)" ]; then
+    echo "fcitx5 已在运行 (pid $(fcitx_pid))"
+  else
+    # 关键：必须 --disable ibusfrontend，否则抢 org.freedesktop.IBus 会把 ibus 挤掉
+    as_user setsid nohup /usr/bin/fcitx5 -d --replace \
+      --disable ibusfrontend,xim,fcitx4frontend \
+      >"$FLOG" 2>&1 </dev/null &
+    sleep 5
+    if [ -z "$(fcitx_pid)" ]; then
+      echo "❌ fcitx5 启动失败，看 $FLOG" >&2
+      tail -10 "$FLOG" >&2
+      return 1
+    fi
+    echo "fcitx5 已启动 (pid $(fcitx_pid))"
+  fi
+
+  # 自检：IBus 名字必须还在 ibus-daemon 手里
+  local owner; owner=$(ibus_owner)
+  if [ "$owner" = "$(fcitx_pid)" ]; then
+    echo "❌ ERROR: fcitx5 抢走了 org.freedesktop.IBus！GNOME 输入法会失效。" >&2
+    echo "   立刻执行: tb-ime-switch off" >&2
+    return 1
+  fi
+  echo "✓ IBus 名字仍归 ibus-daemon ($owner)"
+
+  # 把 WowType 设为 fcitx5 的当前输入法
+  as_user busctl --user call org.fcitx.Fcitx5 /controller \
+    org.fcitx.Fcitx.Controller1 SetCurrentIM s wowtype 2>/dev/null
+
+  echo
+  echo "用法：程序里要打字时加环境变量"
+  echo "  GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx <程序>"
+  echo "或用: tb-wowtype-run <程序>"
+}
+
+do_stop() {
+  if [ -n "$(fcitx_pid)" ]; then
+    kill -TERM "$(fcitx_pid)"
+    sleep 2
+    echo "fcitx5 已停止（ibus 不受影响）"
+  else
+    echo "fcitx5 没在运行"
+  fi
+}
+
+case "${1:-status}" in
+  wowtype|start|fcitx5) do_start ;;
+  off|stop)             do_stop ;;
+  status)               state ;;
+  *) sed -n '2,35p' "$0" ;;
+esac

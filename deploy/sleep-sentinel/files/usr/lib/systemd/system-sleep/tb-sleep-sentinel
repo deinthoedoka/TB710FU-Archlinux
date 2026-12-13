@@ -1,0 +1,9 @@
+#!/bin/sh
+# systemd-sleep hook: record this suspend durably.
+#
+# systemd-sleep runs hooks in this directory with "pre" (before suspending)
+# and "post" (after a successful resume).  Delegating to tb-sleep-sentinel
+# keeps the state-gathering in one place; see that script for why this is
+# persisted to /var/log instead of the journal (the journal dies with the
+# reset).
+exec /usr/local/bin/tb-sleep-sentinel "${1:-unknown}"

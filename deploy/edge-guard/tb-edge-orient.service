@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU Edge Guard Display Orientation Sync
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb-edge-orient
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

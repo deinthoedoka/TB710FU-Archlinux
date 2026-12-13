@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""CLI control client for TB710FU System Updater (tb-updaterd)."""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+
+SOCKET_PATH = "/run/tb-updater/control.sock"
+
+
+def send_cmd(payload: dict) -> dict:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30.0)
+    s.connect(SOCKET_PATH)
+    s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    if not buf:
+        raise RuntimeError("tb-updaterd 未返回响应")
+    return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+
+
+def stream_job(start_payload: dict, quiet: bool = False) -> dict:
+    sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sub.connect(SOCKET_PATH)
+    sub.sendall(b'{"cmd":"subscribe"}\n')
+
+    # Read initial snapshot first
+    f = sub.makefile("r", encoding="utf-8", errors="replace")
+    _ = f.readline()
+
+    resp = send_cmd(start_payload)
+    if not resp.get("ok"):
+        sub.close()
+        raise RuntimeError(resp.get("error", "启动任务失败"))
+
+    final_status = None
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        ev = json.loads(line)
+        et = ev.get("event")
+        if et == "log" and not quiet:
+            print(ev.get("line", ""))
+        elif et == "done":
+            final_status = ev.get("status")
+            break
+    sub.close()
+    return final_status or send_cmd({"cmd": "status"})
+
+
+def print_status(st: dict) -> None:
+    cfg = st.get("config", {})
+    state = st.get("state", {})
+    updates = state.get("updates", [])
+    deferred = state.get("deferred_updates", [])
+    stage_info = state.get("stage_info") or {}
+    installed = state.get("installed_tb_packages", [])
+
+    boot_mode = "UEFI" if st.get("uefi") else "kShim/Legacy"
+    print(f"内核版本  : {st.get('kernel')} ({boot_mode})")
+    print(f"当前槽位  : {st.get('slot')}")
+    print(f"更新源    : {st.get('effective_repo_url')}")
+    print(f"签名策略  : {cfg.get('sig_level')}")
+    print(f"上次检查  : {state.get('last_check_at') or '从未检查'} ({state.get('last_check_status')})")
+    if state.get("last_check_error"):
+        print(f"检查错误  : {state.get('last_check_error')}")
+    if st.get("reboot_required"):
+        rb = st.get("reboot_info") or {}
+        barrier_tag = " [重启栅栏已锁定后续阶段]" if rb.get("barrier", True) else ""
+        print(f"重启状态  : 需要重启以启用新引导/内核/驱动{barrier_tag}")
+    if stage_info.get("hint"):
+        print(f"分步策略  : {stage_info['hint']}")
+    if st.get("boot_backup"):
+        bak = st["boot_backup"]
+        print(f"引导备份  : {bak.get('backup_path')} ({bak.get('created_at')})")
+    print(f"已装组件  : {len(installed)} 个")
+    for p in installed:
+        print(f"  - {p['name']} {p['version']}")
+    cur_phase_title = stage_info.get("active_phase_title")
+    phase_suffix = f"（当前阶段：{cur_phase_title}）" if cur_phase_title and updates else ""
+    print(f"可用更新  : {len(updates)} 个{phase_suffix}")
+    for u in updates:
+        tags = []
+        if u.get("reboot_barrier"):
+            tags.append("需重启后继续")
+        elif u.get("reboot_required"):
+            tags.append("需重启")
+        tag = f" [{' · '.join(tags)}]" if tags else ""
+        if u.get("action") == "new":
+            print(f"  + {u['name']} {u['new_version']} (新增){tag}")
+        else:
+            print(f"  ^ {u['name']} {u['current_version']} -> {u['new_version']}{tag}")
+    if deferred:
+        print(f"后续待解锁: {len(deferred)} 个（完成当前阶段后自动解锁）")
+        for u in deferred:
+            pt = u.get("phase_title") or f"阶段 {u.get('phase', 30)}"
+            print(f"  ~ [{pt}] {u['name']} -> {u['new_version']}")
+
+
+def cmd_trust_key(keyfile: str, enable_required: bool) -> int:
+    if os.geteuid() != 0:
+        print("trust-key 需要 root 权限（请使用 sudo）", file=sys.stderr)
+        return 1
+    r = subprocess.run(["pacman-key", "--add", keyfile], check=False)
+    if r.returncode != 0:
+        return r.returncode
+    # Extract fingerprint from keyfile
+    out = subprocess.check_output(
+        ["gpg", "--show-keys", "--with-colons", keyfile], text=True
+    )
+    fpr = ""
+    for line in out.splitlines():
+        if line.startswith("fpr:"):
+            fpr = line.split(":")[9]
+            break
+    if not fpr:
+        print("无法从公钥文件提取指纹", file=sys.stderr)
+        return 1
+    subprocess.run(["pacman-key", "--lsign-key", fpr], check=True)
+    print(f"已信任并本地签名公钥: {fpr}")
+    if enable_required:
+        send_cmd({"cmd": "set_config", "sig_level": "Required DatabaseOptional"})
+        print("已将 [tb710fu] 签名校验切换为 Required DatabaseOptional")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TB710FU System Updater CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show current updater status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_ck = sub.add_parser("check", help="Check for updates from [tb710fu]")
+    p_ck.add_argument("--json", action="store_true")
+    p_ck.add_argument("--quiet", action="store_true")
+
+    p_in = sub.add_parser("install", help="Install available [tb710fu] updates")
+    p_in.add_argument("packages", nargs="*", help="Specific package names (default: all)")
+
+    p_mr = sub.add_parser("set-mirror", help="Configure GitHub mirror prefix (or 'none' for direct)")
+    p_mr.add_argument("prefix")
+
+    p_rb = sub.add_parser("rollback-boot", help="Rollback latest boot.img backup")
+
+    p_tk = sub.add_parser("trust-key", help="Import and locally sign TB710FU GPG public key")
+    p_tk.add_argument("keyfile", help="Path to ASCII-armored GPG public key")
+    p_tk.add_argument("--require-sig", action="store_true", help="Switch SigLevel to Required DatabaseOptional")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "status":
+            st = send_cmd({"cmd": "status"})
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            else:
+                print_status(st)
+            return 0
+
+        if args.cmd == "check":
+            st = stream_job({"cmd": "check"}, quiet=args.quiet or args.json)
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            elif not args.quiet:
+                print()
+                print_status(st)
+            return 0 if st.get("job", {}).get("ok", True) else 1
+
+        if args.cmd == "install":
+            st = stream_job({"cmd": "install", "packages": args.packages})
+            return 0 if st.get("job", {}).get("ok", False) else 1
+
+        if args.cmd == "set-mirror":
+            val = "" if args.prefix.lower() in ("none", "direct", "off", "-") else args.prefix
+            st = send_cmd({"cmd": "set_config", "mirror_prefix": val})
+            if not st.get("ok"):
+                print(f"设置失败: {st.get('error')}", file=sys.stderr)
+                return 1
+            print(f"已更新镜像源: {st.get('effective_repo_url')}")
+            return 0
+
+        if args.cmd == "rollback-boot":
+            st = stream_job({"cmd": "rollback_boot"})
+            return 0 if st.get("job", {}).get("ok", False) else 1
+
+        if args.cmd == "trust-key":
+            return cmd_trust_key(args.keyfile, args.require_sig)
+
+    except Exception as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

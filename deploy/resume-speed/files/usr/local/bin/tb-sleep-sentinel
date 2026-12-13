@@ -1,0 +1,102 @@
+#!/bin/sh
+# TB710FU sleep sentinel -- a durable record around every system suspend.
+#
+# Installed as /usr/lib/systemd/system-sleep/tb-sleep-sentinel, which
+# systemd-sleep runs with "pre" before the sleep operation and "post" after
+# a successful resume.
+#
+# Why this exists (2026-11-18): the tablet sometimes enters s2idle and never
+# comes back.  That night the last kernel line was "PM: suspend entry
+# (s2idle)" at 17:09:03, the device stayed dark, and the next boot happened
+# at 18:49:58 with a dirty rootfs (ext4 orphan recovery).  Everything the
+# kernel printed after "suspend entry" is gone: it dies with the reset, and
+# ramoops lives in DDR, which the bootloader re-initialises on a warm reset,
+# so pstore is always empty too.
+#
+# What does survive is this: a userspace hook that runs while the system is
+# still fully alive, writes the state, and fsyncs it.  Partner script
+# tb-boot-marker appends the next boot's side (previous boot tail +
+# bootloader reset reason).  Reading the two together answers:
+#   * did a resume ever happen after the last "pre"?
+#   * what was the machine doing / how much charge was left in the second
+#     before it froze?
+#   * was the boot that followed a reset out of suspend or a later power-up?
+#
+# usage: tb-sleep-sentinel pre|post|test
+#
+# Never fails the suspend: every step is best-effort, exit status is 0.
+
+set -u
+
+TAG=${1:-test}
+LOG_DIR=/var/log/tb-sleep
+LOG=$LOG_DIR/sentinel.log
+MAX=524288
+
+mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
+
+# One generation of rotation keeps this bounded on a 214G rootfs.
+if [ -f "$LOG" ]; then
+    sz=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+    if [ "${sz:-0}" -gt "$MAX" ]; then
+        mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+    fi
+fi
+
+readf() {
+    if [ -r "$1" ]; then
+        cat "$1" 2>/dev/null || printf '?'
+    else
+        printf '?'
+    fi
+}
+
+CAP=$(readf /sys/class/power_supply/battery/capacity)
+BSTAT=$(readf /sys/class/power_supply/battery/status)
+BUV=$(readf /sys/class/power_supply/battery/voltage_now)
+BUI=$(readf /sys/class/power_supply/battery/current_now)
+USB=$(readf /sys/class/power_supply/qcom-battmgr-usb/online)
+WLAN=$(readf /sys/class/net/wlp1s0/operstate)
+WAKEIRQ=$(readf /sys/power/pm_wakeup_irq)
+MONO=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo '?')
+BOOT=$(readf /proc/sys/kernel/random/boot_id)
+
+# Per-boot counters from the kernel ring buffer.  These are what we want to
+# line up against a death: a Wi-Fi driver that had already failed a TX flush
+# or lost its AP, and how many suspends this boot survived so far.
+DMESG=$(dmesg 2>/dev/null || true)
+SENT=$(printf '%s\n' "$DMESG" | grep -c 'PM: suspend entry')
+SRES=$(printf '%s\n' "$DMESG" | grep -c 'PM: suspend exit')
+WFLUSH=$(printf '%s\n' "$DMESG" | grep -c 'failed to flush transmit queue')
+WAUTH=$(printf '%s\n' "$DMESG" | grep -c 'authentication with .* timed out')
+
+# The interesting tail, without the audit/charger poll spam that otherwise
+# fills every 40-line window on this machine.
+TAIL=$(printf '%s\n' "$DMESG" |
+    grep -v -E 'audit: type=|kauditd_printk_skb|nvt_charger_notify_work|audit\(' |
+    tail -n 25 || true)
+# Last Wi-Fi line of this boot: the single most useful hint when the machine
+# dies inside suspend (2026-11-18 died 4 min after an ath12k TX-flush failure).
+WLAST=$(printf '%s\n' "$DMESG" | grep -E 'ath12k|wlp1s0' | tail -1 || true)
+
+# The IRQ that woke us, resolved to its /proc/interrupts name when possible.
+WNAME=-
+if [ "$WAKEIRQ" != "0" ] && [ "$WAKEIRQ" != "?" ]; then
+    WNAME=$(awk -v n="$WAKEIRQ" '$1 == n":" {print $NF}' /proc/interrupts 2>/dev/null)
+    [ -n "${WNAME:-}" ] || WNAME=?
+fi
+
+{
+    printf '%s tag=%s mono=%s boot=%s cap=%s status=%s volt=%s curr=%s usb=%s wlan=%s wakeirq=%s wake=%s sent=%s sres=%s wflush=%s wauth=%s\n' \
+        "$(date '+%F %T %z')" "$TAG" "${MONO:-?}" "${BOOT:-?}" \
+        "$CAP" "$BSTAT" "$BUV" "$BUI" "$USB" "$WLAN" "$WAKEIRQ" "$WNAME" \
+        "$SENT" "$SRES" "$WFLUSH" "$WAUTH"
+    printf '    wlan_last| %s\n' "${WLAST:-none}"
+    printf '%s\n' "$TAIL" | sed 's/^/    dmesg| /'
+} >>"$LOG" 2>/dev/null
+
+# fsync only the sentinel log: guarantees this record survives an abrupt reset
+# without stalling suspend/resume on unrelated dirty pages across the whole system.
+sync "$LOG" 2>/dev/null || true
+
+exit 0

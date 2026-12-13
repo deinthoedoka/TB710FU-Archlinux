@@ -1,0 +1,112 @@
+--- /tmp/orig.dts	2026-11-29 23:37:15.329923549 +0800
++++ /tmp/new.dts	2026-11-29 23:37:15.336923542 +0800
+@@ -3788,6 +3788,7 @@
+ 			#size-cells = <0x00>;
+ 			#sound-dai-cells = <0x01>;
+ 			status = "okay";
+ 
+ 			codec@0,4 {
+ 				compatible = "sdw20217010e00";
+@@ -3870,6 +3871,7 @@
+ 			#size-cells = <0x00>;
+ 			#sound-dai-cells = <0x01>;
+ 			status = "okay";
+ 
+ 			codec@0,3 {
+ 				compatible = "sdw20217010e00";
+@@ -6364,7 +6366,7 @@
+ 				function = "gpio";
+ 				drive-strength = <0x02>;
+ 				bias-pull-up;
+ 			};
+ 
+ 			kb-wake-pin-state {
+@@ -6372,7 +6374,7 @@
+ 				function = "gpio";
+ 				drive-strength = <0x02>;
+ 				bias-disable;
+ 			};
+ 		};
+ 
+@@ -6781,7 +6783,7 @@
+ 					regulator-allow-set-load;
+ 					regulator-allowed-modes = <0x01 0x03>;
+ 					regulator-boot-on;
+ 				};
+ 
+ 				ldo4 {
+@@ -6812,7 +6814,7 @@
+ 					regulator-allow-set-load;
+ 					regulator-allowed-modes = <0x01 0x03>;
+ 					regulator-boot-on;
+ 				};
+ 
+ 				ldo9 {
+@@ -8447,6 +8449,7 @@
+ 		vdd-io-supply = <0x8a>;
+ 		vdd-mic-bias-supply = <0x134>;
+ 		#sound-dai-cells = <0x01>;
+ 	};
+ 
+ 	vph-pwr-regulator {
+@@ -8543,6 +8546,7 @@
+ 		pinctrl-names = "default", "sleep";
+ 		pinctrl-0 = <0x161 0x162 0x163 0x164>;
+ 		pinctrl-1 = <0x165 0x166 0x167 0x168>;
++		audio-routing = "IN1_HPHL", "HPHL_OUT", "IN2_HPHR", "HPHR_OUT", "AMIC1", "MIC BIAS1", "AMIC2", "MIC BIAS2", "AMIC3", "MIC BIAS3", "AMIC4", "MIC BIAS3", "AMIC5", "MIC BIAS4", "TX SWR_INPUT0", "ADC1_OUTPUT", "TX SWR_INPUT1", "ADC2_OUTPUT", "TX SWR_INPUT2", "ADC3_OUTPUT", "TX SWR_INPUT3", "ADC4_OUTPUT";
+ 
+ 		aw-spk-dai-link {
+ 			link-name = "AW882xx Playback";
+@@ -8562,6 +8566,38 @@
+ 				sound-dai = <0x16e>;
+ 			};
+ 		};
++
++		wcd-playback-dai-link {
++			link-name = "WCD Playback";
++
++			cpu {
++				sound-dai = <0x169 0x71>;
++			};
++
++			codec {
++				sound-dai = <0x16f 0x00 0x170 0x00 0xcc 0x00>;
++			};
++
++			platform {
++				sound-dai = <0x16e>;
++			};
++		};
++
++		wcd-capture-dai-link {
++			link-name = "WCD Capture";
++
++			cpu {
++				sound-dai = <0x169 0x78>;
++			};
++
++			codec {
++				sound-dai = <0x16f 0x01 0x171 0x01 0xd0 0x00>;
++			};
++
++			platform {
++				sound-dai = <0x16e>;
++			};
++		};
+ 	};
+ 
+ 	lenovo-keyboard {
+@@ -8569,10 +8605,10 @@
+ 		plug-gpios = <0x76 0x51 0x10>;
+ 		uart-wake-gpios = <0x76 0x89 0x00>;
+ 		tx-en-gpios = <0x76 0x64 0x00>;
+-		vreg_l1b_1p8-supply = <0x16f>;
+-		vreg_l8b_1p8-supply = <0x170>;
++		vreg_l1b_1p8-supply = <0x172>;
++		vreg_l8b_1p8-supply = <0x173>;
+ 		pinctrl-names = "default";
+-		pinctrl-0 = <0x171 0x172>;
++		pinctrl-0 = <0x174 0x175>;
+ 		status = "okay";
+ 	};
+ 

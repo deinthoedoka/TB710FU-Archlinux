@@ -1,0 +1,77 @@
+#!/bin/bash
+# TB710FU charging guard: detect the "cable attached at boot -> no PD contract"
+# stuck state and notify the desktop user to re-plug the cable.
+#
+# Stuck signature (verified 2026-11-23, see reports/tb710fu-charge-stuck-at-boot-20261124.md):
+#   qcom-battmgr-usb/online == 1      (VBUS present, cable is in)
+#   battery/current_now     < -150000 (battery is actually DISCHARGING)
+#   battery/status falsely says "Charging", so status must NOT be used.
+#
+# Recovery is physical: unplug + replug makes the ADSP re-run connector
+# negotiation. No software path exists (UCSI CONNECTOR_RESET is a no-op,
+# GET_CONNECTOR_STATUS returns EIO, PD restart is disabled by the ADSP).
+#
+# Run as a system service (needs root to read nothing special, but keeps a
+# single instance). Notifications are delivered to the active graphical seat.
+set -u
+PS=/sys/class/power_supply
+THRESH=-150000
+NEED=3           # consecutive hits
+POLL=5           # seconds
+GRACE=45         # seconds after boot before we start judging
+REMIND=600       # re-notify interval (s)
+MAX_NOTIFY=3
+
+log() { echo "$(date -Is) $*"; }
+
+desktop_user() {
+	# First user session on a real seat (GNOME wayland on tty2).
+	# loginctl list-sessions columns: SESSION UID USER SEAT DISTANCE CLASS TTY ...
+	loginctl list-sessions --no-legend 2>/dev/null | awk '$4=="seat0" && $6=="user" {print $2; exit}'
+}
+
+notify() {
+	local uid="$1" msg="$2"
+	[ -z "$uid" ] && { log "no seated user; cannot notify"; return; }
+	local runtime="/run/user/$uid"
+	[ -S "$runtime/bus" ] || { log "no dbus session for uid=$uid"; return; }
+	setsid runuser -u -- "$(id -nu "$uid")" -- \
+		env XDG_RUNTIME_DIR="$runtime" \
+		    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+		    notify-send -u critical -t 0 \
+		    "充电未建立" "$msg" 2>/dev/null ||
+		log "notify-send failed for uid=$uid"
+}
+
+count=0 notified=0 last_boot=$(awk '{print $1}' /proc/uptime | cut -d. -f1)
+sleep "$GRACE"
+
+while :; do
+	on=$(cat $PS/qcom-battmgr-usb/online 2>/dev/null)
+	cur=$(cat $PS/battery/current_now 2>/dev/null)
+	mode=$(cat /sys/class/typec/port0/power_operation_mode 2>/dev/null)
+
+	if [ "$on" = "1" ] && [ -n "$cur" ] && [ "$cur" -lt "$THRESH" ]; then
+		count=$((count + 1))
+	else
+		count=0
+	fi
+
+	if [ "$count" -ge "$NEED" ] && [ "$notified" -lt "$MAX_NOTIFY" ]; then
+		notified=$((notified + 1))
+		log "STUCK detected (online=$on current=$cur typec=$mode) -> notify #$notified"
+		notify "$(desktop_user)" \
+			"USB-C 已连接但没有建立充电合同（当前电流 ${cur}uA，模式 ${mode:-default}）。请拔掉充电线再重新插上。"
+		sleep "$REMIND"
+	elif [ "$count" -ge "$NEED" ]; then
+		log "STUCK still present, notifications exhausted (cap=$MAX_NOTIFY)"
+		sleep "$REMIND"
+	else
+		# Recovered: allow notifying again if it goes stuck later.
+		if [ "$notified" -gt 0 ] && [ "$count" -eq 0 ]; then
+			log "charging recovered, resetting notify counter"
+			notified=0
+		fi
+		sleep "$POLL"
+	fi
+done

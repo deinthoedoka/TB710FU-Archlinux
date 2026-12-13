@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU: heal the black screen at every new GNOME session (greeter / user)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-display-watch
+Restart=always
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

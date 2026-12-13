@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# TB710FU GameMode -> tb-powerprofiles 自动切换钩子
+# 进入游戏时向 org.freedesktop.UPower.PowerProfiles 申请 HoldProfile("performance")，
+# 退出游戏时按保存的 cookie 释放，自动回落到用户原本选择的档位（balanced / power-saver）。
+set -euo pipefail
+
+ACTION="${1:-}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+COOKIE_FILE="${RUNTIME_DIR}/tb-gamemode-ppd.cookie"
+
+DEST="org.freedesktop.UPower.PowerProfiles"
+OBJ="/org/freedesktop/UPower/PowerProfiles"
+IFACE="org.freedesktop.UPower.PowerProfiles"
+
+release_cookie() {
+    if [[ -f "$COOKIE_FILE" ]]; then
+        local c
+        c="$(cat "$COOKIE_FILE" 2>/dev/null || true)"
+        rm -f "$COOKIE_FILE"
+        if [[ "$c" =~ ^[0-9]+$ ]]; then
+            busctl --system call "$DEST" "$OBJ" "$IFACE" ReleaseProfile u "$c" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+case "$ACTION" in
+    start)
+        # 幂等：先清掉可能残留的旧 cookie
+        release_cookie
+        out="$(busctl --system call "$DEST" "$OBJ" "$IFACE" HoldProfile sss \
+            "performance" "GameMode active" "gamemoded" 2>/dev/null || true)"
+        cookie="$(awk '{print $2}' <<<"$out")"
+        if [[ "$cookie" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$cookie" > "$COOKIE_FILE"
+        fi
+        ;;
+    end)
+        release_cookie
+        ;;
+    *)
+        echo "Usage: $0 {start|end}" >&2
+        exit 2
+        ;;
+esac

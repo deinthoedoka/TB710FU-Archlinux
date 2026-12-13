@@ -48,7 +48,7 @@ KEY_POWER = 116
 DRY_RUN = os.environ.get("TB_POWER_DRY_RUN") == "1"
 DEVICE_OVERRIDE = os.environ.get("TB_POWER_KEY_DEVICE")
 LONG_PRESS_MS = int(os.environ.get("TB_POWER_LONG_MS", "1000"))
-RESUME_SUPPRESS_S = 3.0
+RESUME_SUPPRESS_S = 1.5
 RESUME_STALE_S = 60.0
 ACTION_COOLDOWN_S = 0.6
 # tb-backlight-dpms mirrors the DPMS state here: 0 means lit, anything else
@@ -74,6 +74,7 @@ SESSION_IFACE = "org.gnome.SessionManager"
 # gsd-power and does not need this.
 AUX_DEVICE_NAMES = (
     "NVTCapacitiveTouchScreen",
+    "TB710FU TouchScreen",
     "TB710FU Volume Rocker",
     "tb-cover-wake",
     "gpio-keys",
@@ -101,6 +102,7 @@ class PowerKey:
         self._suspended = False
         self._resume_realtime = 0.0
         self._blanked_by_us = False
+        self._blank_gen = 0
         self._loop = GLib.MainLoop()
 
         self._system.signal_subscribe(
@@ -138,6 +140,7 @@ class PowerKey:
             self._ignore_release = False
             self._long_fired = False
             self._blanked_by_us = False
+            self._blank_gen += 1
             log("suspending; queued key events will be dropped")
             return
         self._suspended = False
@@ -302,20 +305,52 @@ class PowerKey:
         self._last_action = time.monotonic()
         if self._screen_dark():
             return
-        log("short press -> lock + screen off")
+        log("short press -> lock + suspend")
         self._screen_off()
 
     def _screen_off(self):
         if DRY_RUN:
             log("dry-run: would lock the session and power the panel down")
             return
-        self._lock_session()
+        self._blank_gen += 1
+        gen = self._blank_gen
+        if self._is_session_locked():
+            self._blank_panel(gen)
+            return
+        # Wait for ScreenSaver.Lock() to complete (lock-screen-shown, ~250ms)
+        # before setting PowerSaveMode=1.  Blanking the panel mid-animation
+        # freezes GNOME Shell's _lockDialogGroup at translation_y=-screen_height;
+        # rotating to a shorter orientation before unlock then causes
+        # _hideLockScreen() to compute a negative uint32 duration and abort
+        # deactivate(), leaving the shell stuck in a modal grab.
+        self._lock_session_then_blank(gen)
+
+    def _blank_panel(self, gen):
+        if gen != self._blank_gen or self._suspended:
+            return
+        try:
+            self._system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Suspend",
+                GLib.Variant("(b)", [False]),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            log("suspend requested")
+            return
+        except Exception as error:  # noqa: BLE001
+            log(f"suspend failed ({error}); falling back to PowerSaveMode=1")
         if self._set_power_save_mode(1):
             self._blanked_by_us = True
         else:
             log("panel power-down unavailable; the session is locked")
 
     def _wake(self):
+        self._blank_gen += 1
         if not self._blanked_by_us:
             # GNOME's own idle blank: gsd-power unblanks on the same input.
             return
@@ -323,25 +358,64 @@ class PowerKey:
             self._blanked_by_us = False
             log("panel back on")
 
-    def _lock_session(self):
-        # The org.gnome.ScreenSaver stub proxies to gnome-shell's ScreenShield.
-        # SetActive(true) engages the shield at once.  Lock() forces the lock
-        # even when the screen is already shielded, but it can block in that
-        # state, so it is only fired asynchronously with a short timeout.
+    def _is_session_locked(self):
         try:
-            self._session.call_sync(
+            res = self._session.call_sync(
                 SCREENSAVER,
                 SCREENSAVER_PATH,
                 SCREENSAVER_IFACE,
-                "SetActive",
-                GLib.Variant("(b)", [True]),
+                "GetActive",
+                None,
                 None,
                 Gio.DBusCallFlags.NONE,
-                2000,
+                500,
                 None,
             )
-        except Exception as error:  # noqa: BLE001 - daemon: log and fall back
-            log(f"ScreenSaver.SetActive failed: {error}")
+            if res.unpack()[0]:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+        # ScreenSaver.GetActive() only turns true after the post-curtain
+        # fade-to-black; check login1's LockedHint on our graphical session
+        # as well so pressing power again on an already-locked screen blanks
+        # immediately without re-invoking Lock().
+        try:
+            uid = os.getuid()
+            res = self._system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            )
+            for _sid, s_uid, _user, seat, obj_path in res.unpack()[0]:
+                if s_uid == uid and seat:
+                    hint = self._system.call_sync(
+                        "org.freedesktop.login1",
+                        obj_path,
+                        PROPERTIES_IFACE,
+                        "Get",
+                        GLib.Variant("(ss)", [
+                            "org.freedesktop.login1.Session",
+                            "LockedHint",
+                        ]),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        500,
+                        None,
+                    )
+                    if hint.unpack()[0]:
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _lock_session_then_blank(self, gen):
         try:
             self._session.call(
                 SCREENSAVER,
@@ -351,22 +425,26 @@ class PowerKey:
                 None,
                 None,
                 Gio.DBusCallFlags.NONE,
-                1500,
+                800,
                 None,
                 self._on_lock_done,
-                None,
+                gen,
             )
         except Exception as error:  # noqa: BLE001
             log(f"ScreenSaver.Lock call failed: {error}")
             self._lock_via_loginctl()
+            self._blank_panel(gen)
 
     def _on_lock_done(self, connection, result, user_data=None):
+        gen = user_data
         try:
             connection.call_finish(result)
             log("session locked")
         except Exception as error:  # noqa: BLE001
             log(f"ScreenSaver.Lock failed: {error}")
-            self._lock_via_loginctl()
+            if not self._is_session_locked():
+                self._lock_via_loginctl()
+        self._blank_panel(gen)
 
     def _lock_via_loginctl(self):
         try:

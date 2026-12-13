@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tb-touch-gestures"
+          path="/org/gnome/shell/extensions/tb-touch-gestures/">
+
+    <key name="back-enabled" type="b">
+      <default>true</default>
+      <summary>左右边缘内滑 = 返回</summary>
+      <description>从屏幕左/右边缘向内滑，发送 Alt+Left（浏览器/文件管理器/多数应用的后退）。</description>
+    </key>
+
+    <key name="home-enabled" type="b">
+      <default>true</default>
+      <summary>底边上滑 = 多任务</summary>
+      <description>从屏幕底边向上滑打开多任务总览（≈ 安卓最近任务）。虚拟键盘弹着时、底边落在键盘上的触摸不生效。</description>
+    </key>
+
+    <key name="top-enabled" type="b">
+      <default>true</default>
+      <summary>顶栏下滑 = 快捷设置</summary>
+      <description>从顶栏向下滑打开/关闭快捷设置与通知。</description>
+    </key>
+
+    <key name="edge-width" type="i">
+      <default>24</default>
+      <range min="8" max="80"/>
+      <summary>左右边缘感应宽度（逻辑像素）</summary>
+      <description>触摸起点离屏幕左右边缘在这个距离内才算返回手势的起手。因为手势不拦截事件，调宽不会造成点击死区。</description>
+    </key>
+
+    <key name="bottom-band" type="i">
+      <default>20</default>
+      <range min="8" max="80"/>
+      <summary>底边感应高度（逻辑像素）</summary>
+      <description>触摸起点离屏幕底边在这个距离内才算上滑手势的起手。</description>
+    </key>
+
+    <key name="top-band" type="i">
+      <default>40</default>
+      <range min="4" max="120"/>
+      <summary>顶边下滑的感应带高度（逻辑像素）</summary>
+      <description>从顶栏下沿往下算的起手高度；全屏应用（没有顶栏）时从屏幕最上沿算起。顶栏自身的触摸接不了：面板上的 Clutter.ClickGesture 会 claim 掉触摸序列，扩展收不到后续 UPDATE。</description>
+    </key>
+
+    <key name="swipe-threshold" type="i">
+      <default>56</default>
+      <range min="24" max="240"/>
+      <summary>触发位移（逻辑像素）</summary>
+      <description>主方向位移超过这个值才执行手势动作。返回手势另有方向判定：主方向位移要大于次方向位移的 1.4 倍。</description>
+    </key>
+
+    <key name="debug-log" type="b">
+      <default>false</default>
+      <summary>把每次触摸的起手判定写进 journal</summary>
+      <description>排障用：每次触摸开始都打印坐标、起手位置分类、候选手势，以及被跳过的原因。</description>
+    </key>
+
+    <key name="show-indicator" type="b">
+      <default>true</default>
+      <summary>返回手势显示提示胶囊</summary>
+      <description>边缘内滑时在屏幕边显示一个跟随手指滑入的箭头胶囊，松手即消失。</description>
+    </key>
+
+  </schema>
+</schemalist>

@@ -1,0 +1,41 @@
+diff --git a/crates/dexhid/src/daemon.rs b/crates/dexhid/src/daemon.rs
+index d086a82..61d46c0 100644
+--- a/crates/dexhid/src/daemon.rs
++++ b/crates/dexhid/src/daemon.rs
+@@ -60,7 +60,13 @@ fn env_dir(var: &str, home_rel: &str) -> PathBuf {
+ }
+ 
+ fn find_dev(name: &str) -> Option<String> {
+-    event_nodes().into_iter().find(|p| Dev::open(p, false).map(|d| d.name() == name).unwrap_or(false))
++    let nodes = event_nodes();
++    for cand in name.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
++        if let Some(p) = nodes.iter().find(|p| Dev::open(p, false).map(|d| d.name() == cand).unwrap_or(false)) {
++            return Some(p.clone());
++        }
++    }
++    None
+ }
+ 
+ /// the RouterCfg for a config (`res` = touchscreen units / mm)
+@@ -219,6 +225,9 @@ pub fn run(opts: Opts) -> i32 {
+                     tmax = (x.maximum, y.maximum);
+                     if x.resolution > 0 {
+                         res = x.resolution;
++                    } else if tmax.0 > 0 && cfg.size_mm[0] > 0.0 && cfg.size_mm[1] > 0.0 {
++                        let span_mm = if tmax.0 >= tmax.1 { cfg.size_mm[0].max(cfg.size_mm[1]) } else { cfg.size_mm[0].min(cfg.size_mm[1]) };
++                        res = ((tmax.0 as f32) / span_mm).round().max(1.0) as i32;
+                     }
+                 }
+                 if let Some(s) = d.absinfo(ABS_MT_SLOT) {
+@@ -1282,6 +1291,11 @@ impl D {
+         let e = self.machine.effective();
+         if e.grab {
+             if self.touch.is_none() {
++                if self.opts.touch_dev.is_none() && self.cfg.touch_dev.is_empty() {
++                    if let Some(fresh) = find_dev(&self.cfg.touchscreen) {
++                        self.touch_path = Some(fresh);
++                    }
++                }
+                 let Some(p) = self.touch_path.clone() else {
+                     println!("ERROR no touchscreen: pad mode impossible");
+                     self.handle(Ev::UiLost, "no-touchscreen");

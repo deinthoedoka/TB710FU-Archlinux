@@ -1,0 +1,5 @@
+bedc52db587f0cdb0b0277672c929b36d1aaa43b9fe17ff7b8d561c65317673c  tb-face-daemon.opt.py
+e591a4884c004cab8ee0e05edb60c33e0255a4acfd9e8c2846b4d9554a69f467  tb-face-daemon.orig.py
+df36de0085f766cc349e4dd3891ca3e021812f0b06e5836e61ca1459183c9b7b  tb-face-daemon-mem.patch
+c190778c4ed83953e7eda88d83ab4ff1c30902123243b69d2f080f59a4967aa7  rollback.sh
+ad1a5ed3da91563955022e4d23236a140704364a768b3b05e94cc8c0815507d8  files/etc/systemd/user/tb-face-daemon.service.d/10-mem.conf

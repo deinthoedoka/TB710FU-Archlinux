@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# DexHid uaccess rules for Lenovo TB710FU (SM8650)
+# Must sort before 73-seat-late.rules so systemd-logind applies uaccess ACLs.
+
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+
+# Internal touchscreen (tb-edge-guard virtual touchscreen + raw Novatek fallback)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="TB710FU TouchScreen", ENV{DEXHID_INTERNAL}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="NVTCapacitiveTouchScreen", ENV{DEXHID_INTERNAL}="1"
+# Active stylus (read passively, never grabbed)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="NVTCapacitivePen", ENV{DEXHID_PEN}="1"
+# Hardware volume buttons for VolUp+VolDown emergency release chord (read passively)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pmic_resin", ENV{DEXHID_CHORD}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys", ENV{DEXHID_CHORD}="1"
+
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{DEXHID_INTERNAL}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{DEXHID_CHORD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{DEXHID_PEN}=="1", TAG+="uaccess"

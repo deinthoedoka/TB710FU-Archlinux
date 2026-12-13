@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.tb710fu.Gyroscope
+Exec=/usr/local/bin/tb-gyro
+User=root
+SystemdService=tb-gyro.service

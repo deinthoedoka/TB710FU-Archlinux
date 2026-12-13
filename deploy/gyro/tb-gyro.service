@@ -1,0 +1,16 @@
+[Unit]
+Description=TB710FU gyroscope bridge (Qualcomm SSC via libssc)
+Documentation=file:/usr/local/src/tb-gyro/tb-gyro.c
+Wants=hexagonrpcd-adsp-sensorspd.service
+After=hexagonrpcd-adsp-sensorspd.service
+
+[Service]
+Type=dbus
+BusName=org.tb710fu.Gyroscope
+ExecStart=/usr/local/bin/tb-gyro
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full

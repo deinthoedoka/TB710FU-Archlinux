@@ -1,0 +1,15 @@
+[Unit]
+Description=TB710FU USB-C DisplayPort Auto Mirror Daemon
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+Environment=GDK_BACKEND=wayland
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/tb-dp-mirror
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

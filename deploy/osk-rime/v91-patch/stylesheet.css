@@ -1,0 +1,55 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+/* The candidate strip spans the full keyboard width and its height is fed
+ * back into the keyboard's preferred height (candidateBar.js
+ * vfunc_get_preferred_height), so it can never overlap the key grid. */
+.word-suggestions.ibus-osk-candidates {
+    spacing: 6px;
+    padding: 10px 12px;
+}
+
+/* Candidate buttons must stay at their natural width: the Pinyin gutter
+ * yields space first (see candidateBar.js vfunc_allocate). */
+.word-suggestions.ibus-osk-candidates StButton {
+    min-width: 40px;
+    padding: 8px 14px;
+}
+
+.word-suggestions.ibus-osk-candidates StLabel {
+    font-size: 1.05em;
+}
+
+.word-suggestions.ibus-osk-preedit {
+    min-height: 0;
+    padding: 4px 12px;
+}
+
+.word-suggestions.ibus-osk-controls {
+    min-height: 0;
+    padding: 4px 0;
+    spacing: 4px;
+}
+
+.word-suggestions .ibus-osk-page {
+    min-width: 32px;
+    min-height: 32px;
+    margin: 0;
+    padding: 4px 0;
+}
+
+.ibus-osk-arrow { icon-size: 20px; }
+
+.word-suggestions.ibus-osk-candidates StButton {
+    min-width: 32px;
+    margin: 0 2px;
+    padding: 6px 8px;
+}
+
+.word-suggestions StButton.ibus-osk-mode {
+    width: 2.5em;
+    min-width: 38px;
+    min-height: 32px;
+    margin: 0;
+    padding: 4px 0;
+    border: 1px solid rgba(128, 128, 128, 0.65);
+}

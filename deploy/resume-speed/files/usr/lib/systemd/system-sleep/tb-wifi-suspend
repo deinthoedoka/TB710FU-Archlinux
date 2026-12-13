@@ -1,0 +1,54 @@
+#!/bin/sh
+# TB710FU: Unbind ath12k_wifi7_pci before s2idle and rebind asynchronously on resume.
+# Prevents WCN7850/MHI/PCIe teardown during kernel dpm_suspend() from
+# hanging the PCIe NoC (which triggers secure-side PS_HOLD poweroff),
+# and eliminates the hwmon parent-sleeping race.
+# On resume (post), rebind is delegated to a transient systemd unit via
+# systemd-run --no-block so user.slice thaws and the display wakes immediately.
+
+DEV="0000:01:00.0"
+DRV="/sys/bus/pci/drivers/ath12k_wifi7_pci"
+FLAG="/run/tb-wifi-unbound"
+LOCK="/run/tb-wifi-suspend.lock"
+WORKER="/usr/local/sbin/tb-wifi-resume"
+UNIT="tb-wifi-resume.service"
+
+case "$1" in
+  pre)
+    # If an async resume worker is still running from a very recent wake,
+    # stop it first so it cannot race with unbind.
+    if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+      logger -t tb-wifi-suspend "pre: stopping in-flight $UNIT"
+      systemctl stop "$UNIT" 2>/dev/null || true
+    fi
+    exec 9>"$LOCK"
+    flock -w 10 9 || logger -t tb-wifi-suspend "pre: lock wait timed out, proceeding"
+    if [ -e "$DRV/$DEV" ]; then
+      touch "$FLAG"
+      if echo "$DEV" > "$DRV/unbind" 2>/dev/null; then
+        logger -t tb-wifi-suspend "pre: unbound $DEV"
+      else
+        logger -t tb-wifi-suspend "pre: unbind $DEV failed"
+      fi
+      sleep 0.3
+    elif [ -e "/sys/bus/pci/devices/$DEV" ] && [ ! -e "/sys/bus/pci/devices/$DEV/driver" ]; then
+      touch "$FLAG"
+    fi
+    ;;
+  post)
+    if [ -f "$FLAG" ] || { [ -e "/sys/bus/pci/devices/$DEV" ] && [ ! -e "/sys/bus/pci/devices/$DEV/driver" ]; }; then
+      systemctl reset-failed "$UNIT" 2>/dev/null || true
+      if ! systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+        if systemd-run --unit=tb-wifi-resume --collect --no-block \
+             --description="TB710FU async Wi-Fi resume" \
+             "$WORKER" 2>/dev/null; then
+          logger -t tb-wifi-suspend "post: scheduled async $UNIT"
+        else
+          logger -t tb-wifi-suspend "post: systemd-run failed, running $WORKER synchronously"
+          "$WORKER"
+        fi
+      fi
+    fi
+    ;;
+esac
+exit 0

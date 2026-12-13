@@ -1,0 +1,37 @@
+.tb-face-pill {
+    background-color: rgba(24, 24, 28, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    padding: 8px 18px;
+    spacing: 10px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+}
+
+.tb-face-pill:hover {
+    background-color: rgba(38, 38, 44, 0.84);
+}
+
+.tb-face-pill-scanning {
+    border-color: rgba(120, 185, 255, 0.55);
+}
+
+.tb-face-pill-success {
+    background-color: rgba(24, 92, 48, 0.85);
+    border-color: rgba(98, 224, 138, 0.75);
+}
+
+.tb-face-pill-failed {
+    background-color: rgba(60, 32, 32, 0.78);
+    border-color: rgba(255, 130, 130, 0.45);
+}
+
+.tb-face-icon {
+    icon-size: 18px;
+    color: #ffffff;
+}
+
+.tb-face-label {
+    color: #ffffff;
+    font-size: 11pt;
+    font-weight: 600;
+}

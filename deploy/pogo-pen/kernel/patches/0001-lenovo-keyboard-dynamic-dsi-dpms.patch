@@ -1,0 +1,61 @@
+--- a/lenovo_keyboard_core.c
++++ b/lenovo_keyboard_core.c
+@@ -1332,6 +1332,38 @@
+ static struct delayed_work lenovo_kb_lcd_poll_work;
+ static int lenovo_kb_last_dpms = -1;
+ static bool lenovo_kb_power_sent;
++static const char *lenovo_kb_dpms_path;
++
++static struct file *lenovo_kb_open_dsi_dpms(void)
++{
++	static const char * const candidates[] = {
++		"/sys/class/drm/card0-DSI-1/dpms",
++		"/sys/class/drm/card1-DSI-1/dpms",
++		"/sys/class/drm/card2-DSI-1/dpms",
++		"/sys/class/drm/card0-DSI-0/dpms",
++		"/sys/class/drm/card1-DSI-0/dpms",
++	};
++	struct file *f;
++	size_t i;
++
++	if (lenovo_kb_dpms_path) {
++		f = filp_open(lenovo_kb_dpms_path, O_RDONLY, 0);
++		if (!IS_ERR(f))
++			return f;
++		lenovo_kb_dpms_path = NULL;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(candidates); i++) {
++		f = filp_open(candidates[i], O_RDONLY, 0);
++		if (!IS_ERR(f)) {
++			lenovo_kb_dpms_path = candidates[i];
++			kb_info("using DSI dpms path: %s\n", lenovo_kb_dpms_path);
++			return f;
++		}
++	}
++
++	return ERR_PTR(-ENOENT);
++}
+ 
+ static void lenovo_kb_lcd_poll_fn(struct work_struct *w)
+ {
+@@ -1341,7 +1373,7 @@
+ 	ssize_t n;
+ 	int on;
+ 
+-	f = filp_open("/sys/class/drm/card1-DSI-1/dpms", O_RDONLY, 0);
++	f = lenovo_kb_open_dsi_dpms();
+ 	if (IS_ERR(f))
+ 		goto resched;
+ 	n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
+--- a/Makefile
++++ b/Makefile
+@@ -4,7 +4,7 @@
+ #
+ #ccflags-$(CONFIG_DRM_MEDIATEK_V2) += -I$(srctree)/drivers/gpu/drm/mediatek/mediatek_v2/
+ 
++CONFIG_LENOVO_KEYBOARD ?= m
+ obj-$(CONFIG_LENOVO_KEYBOARD)	+= lenovo_keyboard.o
+-obj-m += tb_pogo_overlay.o
+ lenovo_keyboard-objs := lenovo_keyboard_core.o
+ lenovo_keyboard-objs += keyboard.o touchpad.o owb_ppp.o

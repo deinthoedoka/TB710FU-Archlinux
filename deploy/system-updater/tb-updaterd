@@ -1,0 +1,1300 @@
+#!/usr/bin/env python3
+"""TB710FU System Updater privileged daemon (socket-activated).
+
+Listens on /run/tb-updater/control.sock (systemd socket activation or standalone),
+exposes a JSON-lines IPC protocol for libtb-settings-updater.so and tb-updater-ctl.
+
+Design guarantees:
+  - Uses an isolated pacman config (/etc/tb710fu-update/pacman.conf) that ONLY
+    includes the [tb710fu] repository hosted on GitHub Releases.
+  - NEVER runs pacman -Syu or touches upstream Arch repos (core/extra/alarm/aur).
+  - Check operations sync into a private checkdb directory (symlinking local DB)
+    so checking updates never locks or modifies /var/lib/pacman/sync.
+  - Supports customizable GitHub mirror prefix (e.g. https://ghfast.top/) with
+    strict URL validation to prevent pacman.conf injection.
+  - Exits cleanly after idle timeout (180s) when socket-activated -> 0 idle RAM.
+"""
+
+import argparse
+import datetime
+import grp
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ETC_DIR = Path("/etc/tb710fu-update")
+CONFIG_PATH = ETC_DIR / "config.json"
+PACMAN_CONF_PATH = ETC_DIR / "pacman.conf"
+MIRRORLIST_PATH = Path("/etc/pacman.d/tb710fu-mirrorlist")
+
+VAR_DIR = Path("/var/lib/tb710fu-update")
+STATE_PATH = VAR_DIR / "state.json"
+CHECKDB_DIR = VAR_DIR / "checkdb"
+BACKUP_DIR = Path("/var/backups/tb710fu-update")
+REBOOT_MARKER = Path("/run/tb-updater-reboot-required")
+SOCKET_PATH = Path("/run/tb-updater/control.sock")
+FLASH_HELPER = Path("/usr/local/libexec/tb-updater/flash-bootimg")
+
+IDLE_TIMEOUT_SEC = 180
+
+# Strictly scoped overwrite globs so pacman can adopt previously script-installed
+# TB710FU device files without blindly overwriting generic Arch system files.
+TB_OVERWRITE_GLOBS = [
+    "usr/local/*",
+    "etc/systemd/system/tb-*",
+    "etc/systemd/user/tb-*",
+    "etc/udev/rules.d/*-tb-*",
+    "etc/tb710fu-*",
+    "etc/tb-edge-guard.conf",
+    "usr/share/tb710fu/*",
+    "usr/share/gnome-shell/extensions/tb-*/*",
+    "usr/share/polkit-1/actions/org.tb710fu.*",
+    "etc/polkit-1/rules.d/*-tb-*",
+    # r3 (2026-11-30): D-Bus 桥接类设备包（陀螺仪等）此前由脚本手动安装，
+    # pacman 接管时需要放行本项目自己的 D-Bus 策略/激活文件（内容与包内逐字节一致）
+    "etc/dbus-1/system.d/org.tb710fu.*",
+    "usr/share/dbus-1/system-services/org.tb710fu.*",
+    # r2 (2026-11-22): 内核模块树——平板上的模块历来是裸装机文件（r25/三摄
+    # 手动 depmod 安装，不属于任何包），pacman 包若携带同路径 .ko 必须授权覆盖
+    "usr/lib/modules/*",
+]
+
+DEFAULT_CONFIG = {
+    "repo_owner": "deinthoedoka",
+    "repo_name": "tb710fu-update",
+    "repo_tag": "repo-aarch64",
+    "repo_db_name": "tb710fu",
+    "mirror_prefix": "",
+    "sig_level": "Optional TrustAll",
+    "auto_check_enabled": True,
+    "check_interval_hours": 6,
+    "include_new_packages": True,
+    "custom_repo_url": "",
+}
+
+ALLOWED_SIG_LEVELS = {
+    "Optional TrustAll",
+    "Required DatabaseOptional",
+    "Required",
+    "Never",
+}
+
+
+PHASE_TITLES = {
+    0: "更新器自升级",
+    10: "底层引导升级",
+    20: "内核驱动与设备树",
+    30: "功能与性能优化",
+}
+
+DEFAULT_DRIVER_PACKAGES = {
+    "tb710fu-nvt-touch",
+    "tb710fu-pogo-pen",
+    "tb710fu-gesture-wake",
+}
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def get_kernel_version() -> str:
+    return os.uname().release
+
+
+def is_uefi_boot() -> bool:
+    return Path("/sys/firmware/efi").is_dir()
+
+
+def resolve_pkg_stage(name: str, pmeta: dict | None = None) -> dict:
+    """Resolve staged-rollout metadata for a package (remote meta overrides defaults)."""
+    pmeta = pmeta if isinstance(pmeta, dict) else {}
+    if name == "tb710fu-system-updater":
+        defaults = {
+            "phase": 0,
+            "category": "updater",
+            "phase_title": PHASE_TITLES[0],
+            "reboot_required": False,
+            "reboot_barrier": False,
+            "require_uefi": False,
+        }
+    elif name == "tb710fu-uboot-uefi" or name.startswith("tb710fu-boot") or name.startswith("linux-"):
+        defaults = {
+            "phase": 10,
+            "category": "boot",
+            "phase_title": PHASE_TITLES[10],
+            "reboot_required": True,
+            "reboot_barrier": True,
+            "require_uefi": False,
+        }
+    elif name in DEFAULT_DRIVER_PACKAGES:
+        defaults = {
+            "phase": 20,
+            "category": "drivers",
+            "phase_title": PHASE_TITLES[20],
+            "reboot_required": True,
+            "reboot_barrier": True,
+            "require_uefi": True,
+        }
+    else:
+        defaults = {
+            "phase": 30,
+            "category": "features",
+            "phase_title": PHASE_TITLES[30],
+            "reboot_required": False,
+            "reboot_barrier": False,
+            "require_uefi": False,
+        }
+
+    phase = int(pmeta["phase"]) if "phase" in pmeta and pmeta["phase"] is not None else defaults["phase"]
+    category = str(pmeta.get("category") or defaults["category"])
+    phase_title = str(pmeta.get("phase_title") or PHASE_TITLES.get(phase) or defaults["phase_title"])
+    reboot_barrier = bool(pmeta["reboot_barrier"]) if "reboot_barrier" in pmeta else defaults["reboot_barrier"]
+    reboot_required = (
+        bool(pmeta["reboot_required"]) if "reboot_required" in pmeta else defaults["reboot_required"]
+    ) or reboot_barrier
+    require_uefi = bool(pmeta["require_uefi"]) if "require_uefi" in pmeta else defaults["require_uefi"]
+
+    return {
+        "phase": phase,
+        "category": category,
+        "phase_title": phase_title,
+        "reboot_required": reboot_required,
+        "reboot_barrier": reboot_barrier,
+        "require_uefi": require_uefi,
+    }
+
+
+def apply_stage_gate(
+    all_updates: list[dict],
+    reboot_info: dict | None,
+    uefi_active: bool,
+) -> tuple[list[dict], list[dict], dict]:
+    """Partition pending updates into active (installable now) and deferred (later phases)."""
+    ordered = sorted(all_updates, key=lambda u: (int(u.get("phase", 30)), u.get("name", "")))
+    distinct_phases = sorted({int(u.get("phase", 30)) for u in ordered})
+
+    if not ordered:
+        return [], [], {
+            "active_phase": None,
+            "active_phase_title": "",
+            "active_reboot_barrier": False,
+            "blocked_by_reboot": False,
+            "blocked_by_uefi": False,
+            "deferred_count": 0,
+            "total_phases": 0,
+            "remaining_phases": [],
+            "hint": "",
+        }
+
+    # If a reboot barrier from a previous stage is still pending in this boot,
+    # hold back ALL subsequent phases until the tablet reboots.
+    if reboot_info is not None and bool(reboot_info.get("barrier", True)):
+        return [], ordered, {
+            "active_phase": None,
+            "active_phase_title": "",
+            "active_reboot_barrier": True,
+            "blocked_by_reboot": True,
+            "blocked_by_uefi": False,
+            "deferred_count": len(ordered),
+            "total_phases": len(distinct_phases),
+            "remaining_phases": distinct_phases,
+            "hint": f"上一阶段更新需要重启生效，重启后将自动解锁剩余 {len(ordered)} 个更新",
+        }
+
+    cur_phase = distinct_phases[0]
+    cur_batch = [u for u in ordered if int(u.get("phase", 30)) == cur_phase]
+    deferred = [u for u in ordered if int(u.get("phase", 30)) > cur_phase]
+    cur_title = cur_batch[0].get("phase_title") or PHASE_TITLES.get(cur_phase, f"阶段 {cur_phase}")
+    cur_barrier = any(bool(u.get("reboot_barrier")) for u in cur_batch)
+
+    if any(bool(u.get("require_uefi")) for u in cur_batch) and not uefi_active:
+        return [], ordered, {
+            "active_phase": cur_phase,
+            "active_phase_title": cur_title,
+            "active_reboot_barrier": cur_barrier,
+            "blocked_by_reboot": False,
+            "blocked_by_uefi": True,
+            "deferred_count": len(ordered),
+            "total_phases": len(distinct_phases),
+            "remaining_phases": distinct_phases,
+            "hint": "当前尚未处于原生 UEFI 引导环境，请先安装底层引导并重启后再继续安装驱动更新",
+        }
+
+    hint = ""
+    if deferred:
+        if cur_barrier:
+            hint = f"当前为「{cur_title}」（{len(cur_batch)} 项），安装并重启后将解锁其余 {len(deferred)} 项更新"
+        else:
+            hint = f"当前为「{cur_title}」（{len(cur_batch)} 项），完成后将自动解锁其余 {len(deferred)} 项更新"
+    elif cur_barrier:
+        hint = f"当前为「{cur_title}」（{len(cur_batch)} 项），安装完成后需要重启平板生效"
+
+    return cur_batch, deferred, {
+        "active_phase": cur_phase,
+        "active_phase_title": cur_title,
+        "active_reboot_barrier": cur_barrier,
+        "blocked_by_reboot": False,
+        "blocked_by_uefi": False,
+        "deferred_count": len(deferred),
+        "total_phases": len(distinct_phases),
+        "remaining_phases": distinct_phases,
+        "hint": hint,
+    }
+
+
+def get_active_slot() -> str:
+    try:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8")
+        m = re.search(r"\bandroidboot\.slot_suffix=(_[ab])\b", cmdline)
+        return f"boot{m.group(1)}" if m else "unknown"
+    except OSError:
+        return "unknown"
+
+
+def validate_mirror_prefix(prefix: str) -> str:
+    prefix = (prefix or "").strip()
+    if not prefix:
+        return ""
+    if any(ch in prefix for ch in "\r\n\t \"'$`\\;"):
+        raise ValueError("镜像地址包含非法字符")
+    parsed = urllib.parse.urlparse(prefix)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("镜像地址必须以 http:// 或 https:// 开头")
+    if not prefix.endswith("/"):
+        prefix += "/"
+    return prefix
+
+
+def validate_custom_repo_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if any(ch in url for ch in "\r\n\t \"'$`\\;"):
+        raise ValueError("自定义源地址包含非法字符")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https", "file"):
+        raise ValueError("自定义源地址协议仅支持 http/https/file")
+    return url.rstrip("/")
+
+
+def build_effective_repo_url(cfg: dict) -> str:
+    custom = (cfg.get("custom_repo_url") or "").strip()
+    if custom:
+        return custom.rstrip("/")
+    owner = cfg.get("repo_owner", "deinthoedoka")
+    repo = cfg.get("repo_name", "tb710fu-update")
+    tag = cfg.get("repo_tag", "repo-aarch64")
+    direct = f"https://github.com/{owner}/{repo}/releases/download/{tag}"
+    mirror = (cfg.get("mirror_prefix") or "").strip()
+    if mirror:
+        if not mirror.endswith("/"):
+            mirror += "/"
+        return f"{mirror}{direct}"
+    return direct
+
+
+def build_direct_repo_url(cfg: dict) -> str:
+    custom = (cfg.get("custom_repo_url") or "").strip()
+    if custom:
+        return custom.rstrip("/")
+    owner = cfg.get("repo_owner", "deinthoedoka")
+    repo = cfg.get("repo_name", "tb710fu-update")
+    tag = cfg.get("repo_tag", "repo-aarch64")
+    return f"https://github.com/{owner}/{repo}/releases/download/{tag}"
+
+
+def verify_peer_wheel(conn: socket.socket) -> tuple[bool, int, str]:
+    """Check SO_PEERCRED: allow root (uid 0) or members of wheel group."""
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", creds)
+    except OSError:
+        return False, -1, "peercred-failed"
+
+    if uid == 0:
+        return True, uid, "root"
+    try:
+        pw = pwd.getpwuid(uid)
+        uname = pw.pw_name
+        wheel = grp.getgrnam("wheel")
+        if gid == wheel.gr_gid or uname in wheel.gr_mem:
+            return True, uid, uname
+        return False, uid, uname
+    except KeyError:
+        return False, uid, str(uid)
+
+
+def vercmp(v1: str, v2: str) -> int:
+    try:
+        r = subprocess.run(["vercmp", v1, v2], capture_output=True, text=True, check=True)
+        return int(r.stdout.strip())
+    except Exception:
+        return 0 if v1 == v2 else (1 if v1 > v2 else -1)
+
+
+class UpdaterDaemon:
+    def __init__(self, systemd_socket: bool = False):
+        self.systemd_socket = systemd_socket
+        self.lock = threading.RLock()
+        self.config: dict = {}
+        self.state: dict = {
+            "last_check_at": "",
+            "last_check_status": "never",  # never | ok | empty_repo | error
+            "last_check_error": "",
+            "updates": [],
+            "deferred_updates": [],
+            "stage_info": {},
+            "installed_tb_packages": [],
+            "release_meta": {},
+            "last_install_at": "",
+            "last_install_ok": True,
+        }
+        self.job = {
+            "active": False,
+            "kind": "",  # check | install | rollback_boot
+            "phase": "idle",
+            "progress": 0.0,
+            "message": "",
+            "logs": [],
+            "ok": True,
+            "error": "",
+        }
+        self.subscribers: list[socket.socket] = []
+        self.last_activity = time.monotonic()
+        self.stop_event = threading.Event()
+
+        self._ensure_dirs()
+        self._load_config()
+        self._write_pacman_files()
+        self._load_state()
+
+    def _ensure_dirs(self) -> None:
+        ETC_DIR.mkdir(parents=True, exist_ok=True)
+        VAR_DIR.mkdir(parents=True, exist_ok=True)
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _load_config(self) -> None:
+        cfg = dict(DEFAULT_CONFIG)
+        if CONFIG_PATH.is_file():
+            try:
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except Exception:
+                pass
+        # Sanitize loaded fields
+        if cfg.get("sig_level") not in ALLOWED_SIG_LEVELS:
+            cfg["sig_level"] = DEFAULT_CONFIG["sig_level"]
+        try:
+            cfg["mirror_prefix"] = validate_mirror_prefix(cfg.get("mirror_prefix", ""))
+        except ValueError:
+            cfg["mirror_prefix"] = ""
+        try:
+            cfg["custom_repo_url"] = validate_custom_repo_url(cfg.get("custom_repo_url", ""))
+        except ValueError:
+            cfg["custom_repo_url"] = ""
+        self.config = cfg
+        self._save_config()
+
+    def _save_config(self) -> None:
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, CONFIG_PATH)
+
+    def _write_pacman_files(self) -> None:
+        eff_url = build_effective_repo_url(self.config)
+        direct_url = build_direct_repo_url(self.config)
+        lines = [
+            "# Managed by tb-updaterd — do not edit manually.",
+            f"Server = {eff_url}",
+        ]
+        if eff_url != direct_url:
+            # Automatic fallback to direct GitHub if mirror fails
+            lines.append(f"Server = {direct_url}")
+        MIRRORLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ml = MIRRORLIST_PATH.with_suffix(".tmp")
+        tmp_ml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(tmp_ml, 0o644)
+        os.replace(tmp_ml, MIRRORLIST_PATH)
+
+        db_name = self.config.get("repo_db_name", "tb710fu")
+        sig_level = self.config.get("sig_level", "Optional TrustAll")
+        pconf = f"""# Managed by tb-updaterd — isolated pacman config ONLY for [{db_name}].
+# Upstream Arch repositories are intentionally excluded to protect patched system packages.
+[options]
+DisableSandbox
+HoldPkg     = pacman glibc
+Architecture = aarch64
+CheckSpace
+ParallelDownloads = 3
+SigLevel    = {sig_level}
+LocalFileSigLevel = Optional
+
+[{db_name}]
+SigLevel = {sig_level}
+Include = {MIRRORLIST_PATH}
+"""
+        tmp_pc = PACMAN_CONF_PATH.with_suffix(".conf.tmp")
+        tmp_pc.write_text(pconf, encoding="utf-8")
+        os.chmod(tmp_pc, 0o644)
+        os.replace(tmp_pc, PACMAN_CONF_PATH)
+
+    def _load_state(self) -> None:
+        if STATE_PATH.is_file():
+            try:
+                loaded = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.state.update(loaded)
+            except Exception:
+                pass
+
+    def _save_state(self) -> None:
+        tmp = STATE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_PATH)
+
+    def _get_reboot_info(self) -> dict | None:
+        if not REBOOT_MARKER.is_file():
+            return None
+        try:
+            data = json.loads(REBOOT_MARKER.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+            return {"action": "update", "timestamp": "", "barrier": True}
+        except Exception:
+            return {"action": "update", "timestamp": "", "barrier": True}
+
+    def _write_reboot_marker(self, packages: list[str], phase: int | None, barrier: bool) -> None:
+        existing = self._get_reboot_info() or {}
+        prev_pkgs = existing.get("packages") if isinstance(existing.get("packages"), list) else []
+        merged_pkgs = sorted(set(prev_pkgs) | set(packages))
+        payload = {
+            "action": existing.get("action") or "staged-update",
+            "timestamp": now_iso(),
+            "packages": merged_pkgs,
+            "phase": phase if phase is not None else existing.get("phase"),
+            "barrier": bool(barrier or existing.get("barrier", False)),
+        }
+        REBOOT_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        tmp = REBOOT_MARKER.with_name(REBOOT_MARKER.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, REBOOT_MARKER)
+
+    def _get_latest_boot_backup(self) -> dict | None:
+        meta = BACKUP_DIR / "latest-backup.json"
+        if not meta.is_file():
+            return None
+        try:
+            d = json.loads(meta.read_text(encoding="utf-8"))
+            if Path(d.get("backup_path", "")).is_file():
+                return d
+        except Exception:
+            pass
+        return None
+
+    def build_status_payload(self) -> dict:
+        with self.lock:
+            reboot = self._get_reboot_info()
+            boot_bak = self._get_latest_boot_backup()
+            return {
+                "ok": True,
+                "kernel": get_kernel_version(),
+                "slot": get_active_slot(),
+                "uefi": is_uefi_boot(),
+                "effective_repo_url": build_effective_repo_url(self.config),
+                "config": dict(self.config),
+                "state": dict(self.state),
+                "job": {
+                    "active": self.job["active"],
+                    "kind": self.job["kind"],
+                    "phase": self.job["phase"],
+                    "progress": self.job["progress"],
+                    "message": self.job["message"],
+                    "ok": self.job["ok"],
+                    "error": self.job["error"],
+                    "logs": list(self.job["logs"][-200:]),
+                },
+                "reboot_required": reboot is not None,
+                "reboot_info": reboot,
+                "boot_backup": boot_bak,
+            }
+
+    def _broadcast_event(self, event: dict) -> None:
+        line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.lock:
+            dead = []
+            for s in self.subscribers:
+                try:
+                    s.sendall(line)
+                except OSError:
+                    dead.append(s)
+            for s in dead:
+                try:
+                    self.subscribers.remove(s)
+                    s.close()
+                except Exception:
+                    pass
+
+    def _log(self, text: str) -> None:
+        text = text.rstrip("\r\n")
+        if not text:
+            return
+        with self.lock:
+            self.job["logs"].append(text)
+            if len(self.job["logs"]) > 500:
+                self.job["logs"] = self.job["logs"][-400:]
+        self._broadcast_event({"event": "log", "line": text})
+
+    def _set_job_progress(self, phase: str, progress: float, message: str) -> None:
+        with self.lock:
+            self.job["phase"] = phase
+            self.job["progress"] = max(0.0, min(1.0, progress))
+            self.job["message"] = message
+        self._broadcast_event({
+            "event": "progress",
+            "kind": self.job["kind"],
+            "phase": phase,
+            "progress": self.job["progress"],
+            "message": message,
+        })
+
+    def _prepare_checkdb(self) -> Path:
+        CHECKDB_DIR.mkdir(parents=True, exist_ok=True)
+        (CHECKDB_DIR / "sync").mkdir(parents=True, exist_ok=True)
+        local_link = CHECKDB_DIR / "local"
+        target_local = Path("/var/lib/pacman/local")
+        if local_link.is_symlink():
+            if local_link.resolve() != target_local:
+                local_link.unlink()
+                local_link.symlink_to(target_local)
+        elif local_link.exists():
+            shutil.rmtree(local_link)
+            local_link.symlink_to(target_local)
+        else:
+            local_link.symlink_to(target_local)
+        return CHECKDB_DIR
+
+    def _fetch_release_meta(self) -> dict:
+        urls = [build_effective_repo_url(self.config) + "/tb710fu-release.json"]
+        direct = build_direct_repo_url(self.config) + "/tb710fu-release.json"
+        if direct not in urls:
+            urls.append(direct)
+
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "tb710fu-updater/1.0"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(data, dict):
+                            return data
+            except Exception:
+                continue
+        return {}
+
+    def _query_local_packages(self) -> dict[str, str]:
+        r = subprocess.run(["pacman", "-Q"], capture_output=True, text=True)
+        pkgs: dict[str, str] = {}
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    pkgs[parts[0]] = parts[1]
+        return pkgs
+
+    def _parse_pacman_si(self, dbpath: Path | None, db_name: str) -> dict[str, dict]:
+        cmd = ["pacman", "--config", str(PACMAN_CONF_PATH)]
+        if dbpath is not None:
+            cmd += ["--dbpath", str(dbpath)]
+        cmd += ["-Si"]
+        env = dict(os.environ, LC_ALL="C")
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        info: dict[str, dict] = {}
+        if r.returncode != 0:
+            return info
+
+        cur: dict[str, str] = {}
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                if "Name" in cur:
+                    info[cur["Name"]] = {
+                        "name": cur.get("Name", ""),
+                        "version": cur.get("Version", ""),
+                        "description": cur.get("Description", ""),
+                        "download_size": cur.get("Download Size", ""),
+                        "installed_size": cur.get("Installed Size", ""),
+                        "build_date": cur.get("Build Date", ""),
+                    }
+                cur = {}
+                continue
+            if ":" in line and not line.startswith(" "):
+                k, v = line.split(":", 1)
+                cur[k.strip()] = v.strip()
+        if "Name" in cur:
+            info[cur["Name"]] = {
+                "name": cur.get("Name", ""),
+                "version": cur.get("Version", ""),
+                "description": cur.get("Description", ""),
+                "download_size": cur.get("Download Size", ""),
+                "installed_size": cur.get("Installed Size", ""),
+                "build_date": cur.get("Build Date", ""),
+            }
+        return info
+
+    def _run_check_job(self) -> None:
+        try:
+            self._set_job_progress("syncing", 0.15, "正在连接更新仓库…")
+            self._write_pacman_files()
+            checkdb = self._prepare_checkdb()
+            db_name = self.config.get("repo_db_name", "tb710fu")
+
+            self._log(f"==> 同步独立源 [{db_name}]: {build_effective_repo_url(self.config)}")
+            cmd = [
+                "pacman",
+                "--config", str(PACMAN_CONF_PATH),
+                "--dbpath", str(checkdb),
+                "-Syy",
+                "--noconfirm",
+            ]
+            env = dict(os.environ, LC_ALL="C")
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=90)
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            for ln in combined.splitlines():
+                if ln.strip():
+                    self._log(ln)
+
+            if proc.returncode != 0:
+                low = combined.lower()
+                # Cleanly distinguish empty repo (404 on first setup) from network/TLS errors
+                if "404" in low or "requested url returned error: 404" in low:
+                    self._log("==> 仓库中尚未发现已发布的 repo-aarch64 索引（首次发版后自动生效）")
+                    local_pkgs = self._query_local_packages()
+                    tb_installed = [
+                        {"name": k, "version": v}
+                        for k, v in sorted(local_pkgs.items())
+                        if k.startswith("tb710fu-") or k.startswith("linux-tb710fu")
+                    ]
+                    with self.lock:
+                        self.state["last_check_at"] = now_iso()
+                        self.state["last_check_status"] = "empty_repo"
+                        self.state["last_check_error"] = ""
+                        self.state["updates"] = []
+                        self.state["installed_tb_packages"] = tb_installed
+                        self.state["release_meta"] = {}
+                        self._save_state()
+                        self.job["ok"] = True
+                        self.job["error"] = ""
+                    self._set_job_progress("done", 1.0, "仓库已就绪，尚未发布更新包")
+                    return
+                raise RuntimeError(combined.strip().splitlines()[-1] if combined.strip() else "同步仓库失败")
+
+            self._set_job_progress("comparing", 0.65, "正在比对已安装版本…")
+            repo_pkgs = self._parse_pacman_si(checkdb, db_name)
+            local_pkgs = self._query_local_packages()
+            release_meta = self._fetch_release_meta()
+            pkg_meta_map = release_meta.get("packages", {}) if isinstance(release_meta, dict) else {}
+
+            include_new = bool(self.config.get("include_new_packages", True))
+            all_updates = []
+            installed_tb = []
+
+            for name, rinfo in sorted(repo_pkgs.items()):
+                rver = rinfo["version"]
+                lver = local_pkgs.get(name)
+                pmeta = pkg_meta_map.get(name, {}) if isinstance(pkg_meta_map, dict) else {}
+                stage = resolve_pkg_stage(name, pmeta)
+                base_desc = pmeta.get("notes") or rinfo.get("description", "")
+                if lver is not None:
+                    installed_tb.append({
+                        "name": name,
+                        "version": lver,
+                        "description": rinfo.get("description", ""),
+                    })
+                    if vercmp(rver, lver) > 0:
+                        all_updates.append({
+                            "name": name,
+                            "action": "upgrade",
+                            "current_version": lver,
+                            "new_version": rver,
+                            "description": base_desc,
+                            "download_size": rinfo.get("download_size", ""),
+                            "installed_size": rinfo.get("installed_size", ""),
+                            **stage,
+                        })
+                elif include_new:
+                    all_updates.append({
+                        "name": name,
+                        "action": "new",
+                        "current_version": "",
+                        "new_version": rver,
+                        "description": base_desc,
+                        "download_size": rinfo.get("download_size", ""),
+                        "installed_size": rinfo.get("installed_size", ""),
+                        **stage,
+                    })
+
+            # Also include any locally installed tb710fu-* packages even if removed from remote
+            seen = {p["name"] for p in installed_tb}
+            for k, v in sorted(local_pkgs.items()):
+                if (k.startswith("tb710fu-") or k.startswith("linux-tb710fu")) and k not in seen:
+                    installed_tb.append({"name": k, "version": v, "description": ""})
+
+            reboot_info = self._get_reboot_info()
+            uefi_active = is_uefi_boot()
+            updates, deferred_updates, stage_info = apply_stage_gate(all_updates, reboot_info, uefi_active)
+
+            # Prefix stage tag into description when multiple phases exist so even
+            # older GNOME Settings UI binaries clearly show the active phase.
+            if deferred_updates and updates:
+                for u in updates:
+                    tag = f"[{u.get('phase_title') or '当前阶段'}]"
+                    if not u["description"].startswith("["):
+                        u["description"] = f"{tag} {u['description']}".strip()
+
+            with self.lock:
+                self.state["last_check_at"] = now_iso()
+                self.state["last_check_status"] = "ok"
+                self.state["last_check_error"] = ""
+                self.state["updates"] = updates
+                self.state["deferred_updates"] = deferred_updates
+                self.state["stage_info"] = stage_info
+                self.state["installed_tb_packages"] = installed_tb
+                self.state["release_meta"] = release_meta
+                self._save_state()
+                self.job["ok"] = True
+                self.job["error"] = ""
+
+            if stage_info.get("blocked_by_reboot"):
+                msg = stage_info.get("hint") or "请先重启平板以解锁后续更新"
+            elif stage_info.get("blocked_by_uefi"):
+                msg = stage_info.get("hint") or "需先进入原生 UEFI 引导环境后再安装驱动更新"
+            elif updates and deferred_updates:
+                msg = (
+                    f"当前阶段「{stage_info.get('active_phase_title', '')}」有 {len(updates)} 个更新"
+                    f"（另有 {len(deferred_updates)} 个后续阶段更新待解锁）"
+                )
+            elif updates:
+                msg = f"发现 {len(updates)} 个可用更新"
+            else:
+                msg = "系统已是最新"
+            self._log(f"==> 检查完成: {msg}")
+            if stage_info.get("hint"):
+                self._log(f"==> 分步提示: {stage_info['hint']}")
+            self._set_job_progress("done", 1.0, msg)
+
+        except Exception as exc:
+            err = str(exc)
+            self._log(f"[ERROR] 检查更新失败: {err}")
+            with self.lock:
+                self.state["last_check_at"] = now_iso()
+                self.state["last_check_status"] = "error"
+                self.state["last_check_error"] = err
+                self._save_state()
+                self.job["ok"] = False
+                self.job["error"] = err
+            self._set_job_progress("error", 0.0, f"检查失败: {err}")
+        finally:
+            with self.lock:
+                self.job["active"] = False
+                self.last_activity = time.monotonic()
+            self._broadcast_event({"event": "done", "status": self.build_status_payload()})
+
+    def _run_install_job(self, target_packages: list[str]) -> None:
+        self_upgraded = False
+        try:
+            self._write_pacman_files()
+            reboot_info = self._get_reboot_info()
+            if reboot_info is not None and bool(reboot_info.get("barrier", True)):
+                raise RuntimeError("当前存在待生效的底层/引导重启栅栏，请先重启平板后再安装下一阶段更新")
+
+            with self.lock:
+                active_updates = list(self.state.get("updates", []))
+                deferred_updates = list(self.state.get("deferred_updates", []))
+                release_meta = dict(self.state.get("release_meta", {}))
+
+            if not active_updates and not deferred_updates:
+                # Re-check via staged gate if nothing cached yet
+                self._log("==> 当前无待安装缓存，先刷新仓库并计算当前阶段…")
+                self._set_job_progress("syncing", 0.1, "正在刷新仓库…")
+                checkdb = self._prepare_checkdb()
+                subprocess.run(
+                    ["pacman", "--config", str(PACMAN_CONF_PATH), "--dbpath", str(checkdb), "-Syy", "--noconfirm"],
+                    capture_output=True, text=True, timeout=90,
+                )
+                repo_pkgs = self._parse_pacman_si(checkdb, self.config.get("repo_db_name", "tb710fu"))
+                local_pkgs = self._query_local_packages()
+                release_meta = self._fetch_release_meta()
+                pkg_meta_map = release_meta.get("packages", {}) if isinstance(release_meta, dict) else {}
+                all_updates = []
+                for name, rinfo in sorted(repo_pkgs.items()):
+                    lver = local_pkgs.get(name)
+                    if lver is None or vercmp(rinfo["version"], lver) > 0:
+                        stage = resolve_pkg_stage(name, pkg_meta_map.get(name, {}))
+                        all_updates.append({
+                            "name": name,
+                            "action": "new" if lver is None else "upgrade",
+                            "current_version": lver or "",
+                            "new_version": rinfo["version"],
+                            "description": (pkg_meta_map.get(name, {}) or {}).get("notes") or rinfo.get("description", ""),
+                            "download_size": rinfo.get("download_size", ""),
+                            "installed_size": rinfo.get("installed_size", ""),
+                            **stage,
+                        })
+                active_updates, deferred_updates, stage_info = apply_stage_gate(
+                    all_updates, self._get_reboot_info(), is_uefi_boot()
+                )
+                with self.lock:
+                    self.state["updates"] = active_updates
+                    self.state["deferred_updates"] = deferred_updates
+                    self.state["stage_info"] = stage_info
+                    self.state["release_meta"] = release_meta
+                    self._save_state()
+
+            if not active_updates and deferred_updates:
+                if not is_uefi_boot() and any(u.get("require_uefi") for u in deferred_updates):
+                    raise RuntimeError("当前尚未处于原生 UEFI 引导环境，请先安装底层引导并重启平板后再继续")
+                raise RuntimeError("请先重启平板完成上一阶段更新，再安装后续阶段")
+
+            active_map = {u["name"]: u for u in active_updates}
+            deferred_map = {u["name"]: u for u in deferred_updates}
+
+            if target_packages:
+                pkgs = [p for p in target_packages if p]
+                for p in pkgs:
+                    if p in deferred_map:
+                        u = deferred_map[p]
+                        raise RuntimeError(
+                            f"包 {p} 属于后续阶段「{u.get('phase_title', '')}」(phase={u.get('phase')})，"
+                            "请先完成当前阶段更新（并在需要时重启）后再安装"
+                        )
+                    if p not in active_map:
+                        pmeta = (release_meta.get("packages") or {}).get(p, {})
+                        st = resolve_pkg_stage(p, pmeta)
+                        if st.get("require_uefi") and not is_uefi_boot():
+                            raise RuntimeError(f"包 {p} 要求原生 UEFI 引导环境，请先升级引导并重启")
+            else:
+                pkgs = [u["name"] for u in active_updates]
+
+            if not pkgs:
+                with self.lock:
+                    self.job["ok"] = True
+                    self.job["error"] = ""
+                self._set_job_progress("done", 1.0, "没有需要安装的更新")
+                return
+
+            # Validate package names strictly
+            for p in pkgs:
+                if not re.fullmatch(r"[a-zA-Z0-9@._+-]+", p):
+                    raise ValueError(f"非法包名: {p}")
+
+            pkg_meta_map = release_meta.get("packages", {}) if isinstance(release_meta, dict) else {}
+            batch_stages = [active_map.get(p) or resolve_pkg_stage(p, pkg_meta_map.get(p, {})) for p in pkgs]
+            batch_phase = min((int(s.get("phase", 30)) for s in batch_stages), default=30)
+            batch_title = batch_stages[0].get("phase_title") or PHASE_TITLES.get(batch_phase, f"阶段 {batch_phase}")
+            batch_needs_reboot = any(bool(s.get("reboot_required")) for s in batch_stages)
+            batch_has_barrier = any(bool(s.get("reboot_barrier")) for s in batch_stages)
+
+            self._set_job_progress("syncing", 0.15, f"正在同步仓库并准备「{batch_title}」…")
+            self._log(f"==> 当前阶段: {batch_title} (phase={batch_phase}, barrier={batch_has_barrier})")
+            self._log(f"==> 准备安装/更新 {len(pkgs)} 个设备包: {', '.join(pkgs)}")
+            self._log("==> 安全提示: 仅使用隔离配置 /etc/tb710fu-update/pacman.conf，绝不触碰 Arch 上游源")
+
+            cmd = [
+                "pacman",
+                "--config", str(PACMAN_CONF_PATH),
+                "-Sy",
+                "--noconfirm",
+                "--needed",
+            ]
+            for g in TB_OVERWRITE_GLOBS:
+                cmd += ["--overwrite", g]
+            cmd += pkgs
+
+            env = dict(os.environ, LC_ALL="C")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+
+            prog = 0.20
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                self._log(line)
+                low = line.lower()
+                if "downloading" in low or "retrieving packages" in low:
+                    prog = max(prog, 0.40)
+                    self._set_job_progress("downloading", prog, "正在下载更新包…")
+                elif "checking keys" in low or "checking package integrity" in low:
+                    prog = max(prog, 0.65)
+                    self._set_job_progress("verifying", prog, "正在校验软件包完整性…")
+                elif "upgrading " in low or "installing " in low:
+                    prog = min(0.88, max(prog, 0.72) + 0.04)
+                    self._set_job_progress("installing", prog, line)
+                elif "[boot-flash]" in line:
+                    prog = max(prog, 0.90)
+                    self._set_job_progress("flashing", prog, line.replace("[boot-flash] ", ""))
+                elif "running post-transaction hooks" in low:
+                    prog = max(prog, 0.93)
+                    self._set_job_progress("hooks", prog, "正在执行收尾钩子…")
+
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"pacman 退出码 {rc}，请查看上方日志")
+
+            self._set_job_progress("refreshing", 0.96, "正在更新本地状态…")
+            if batch_needs_reboot or batch_has_barrier:
+                self._write_reboot_marker(pkgs, phase=batch_phase, barrier=batch_has_barrier)
+
+            self_upgraded = "tb710fu-system-updater" in pkgs
+
+            # Refresh installed list & recompute active/deferred updates via stage gate
+            local_pkgs = self._query_local_packages()
+            with self.lock:
+                combined_pending = list(self.state.get("updates", [])) + list(self.state.get("deferred_updates", []))
+                still_pending = []
+                seen_names = set()
+                for u in combined_pending:
+                    uname = u["name"]
+                    if uname in seen_names:
+                        continue
+                    seen_names.add(uname)
+                    lver = local_pkgs.get(uname)
+                    if lver is None or vercmp(u["new_version"], lver) > 0:
+                        still_pending.append(u)
+
+                new_active, new_deferred, new_stage_info = apply_stage_gate(
+                    still_pending, self._get_reboot_info(), is_uefi_boot()
+                )
+                self.state["updates"] = new_active
+                self.state["deferred_updates"] = new_deferred
+                self.state["stage_info"] = new_stage_info
+                self.state["last_install_at"] = now_iso()
+                self.state["last_install_ok"] = True
+                # Update installed_tb_packages list
+                tb_map = {p["name"]: p for p in self.state.get("installed_tb_packages", [])}
+                for p in pkgs:
+                    if p in local_pkgs:
+                        tb_map[p] = {
+                            "name": p,
+                            "version": local_pkgs[p],
+                            "description": tb_map.get(p, {}).get("description", ""),
+                        }
+                self.state["installed_tb_packages"] = sorted(tb_map.values(), key=lambda x: x["name"])
+                self._save_state()
+                self.job["ok"] = True
+                self.job["error"] = ""
+
+            if self._get_reboot_info() is not None:
+                if new_deferred:
+                    self._log(
+                        f"==> 阶段「{batch_title}」已完成！请先重启平板，重启后将解锁剩余 {len(new_deferred)} 个更新。"
+                    )
+                    self._set_job_progress("done", 1.0, f"阶段完成，请重启平板以解锁其余 {len(new_deferred)} 个更新")
+                else:
+                    self._log("==> 更新完成！检测到引导/内核/驱动已更新，请重启平板以生效。")
+                    self._set_job_progress("done", 1.0, "更新完成，请重启平板生效")
+            elif new_active:
+                next_title = new_stage_info.get("active_phase_title") or "下一阶段"
+                self._log(
+                    f"==> 阶段「{batch_title}」已完成！已自动解锁「{next_title}」（{len(new_active)} 项），请继续安装。"
+                )
+                self._set_job_progress("done", 1.0, f"阶段完成，已解锁「{next_title}」（{len(new_active)} 项）")
+            else:
+                self._log("==> 更新全部完成！")
+                self._set_job_progress("done", 1.0, "更新完成")
+
+        except Exception as exc:
+            err = str(exc)
+            self._log(f"[ERROR] 安装失败: {err}")
+            with self.lock:
+                self.state["last_install_at"] = now_iso()
+                self.state["last_install_ok"] = False
+                self._save_state()
+                self.job["ok"] = False
+                self.job["error"] = err
+            self._set_job_progress("error", 0.0, f"安装失败: {err}")
+        finally:
+            with self.lock:
+                self.job["active"] = False
+                self.last_activity = time.monotonic()
+            self._broadcast_event({"event": "done", "status": self.build_status_payload()})
+            if self_upgraded and self.systemd_socket:
+                # Gracefully exit after delivering the done event so systemd socket
+                # activation spawns the newly installed tb-updaterd on the next request.
+                threading.Timer(1.2, self.stop_event.set).start()
+
+    def _run_rollback_boot_job(self) -> None:
+        try:
+            self._set_job_progress("rollback", 0.3, "正在回滚上一次 boot.img 备份…")
+            proc = subprocess.Popen(
+                [str(FLASH_HELPER), "rollback"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self._log(line)
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"boot.img 回滚失败 (退出码 {rc})")
+            with self.lock:
+                self.job["ok"] = True
+                self.job["error"] = ""
+            self._set_job_progress("done", 1.0, "已回滚引导镜像，请重启生效")
+        except Exception as exc:
+            err = str(exc)
+            self._log(f"[ERROR] {err}")
+            with self.lock:
+                self.job["ok"] = False
+                self.job["error"] = err
+            self._set_job_progress("error", 0.0, err)
+        finally:
+            with self.lock:
+                self.job["active"] = False
+                self.last_activity = time.monotonic()
+            self._broadcast_event({"event": "done", "status": self.build_status_payload()})
+
+    def start_job(self, kind: str, **kwargs) -> dict:
+        with self.lock:
+            if self.job["active"]:
+                return {"ok": False, "error": f"当前已有任务正在运行 ({self.job['kind']})"}
+            self.job = {
+                "active": True,
+                "kind": kind,
+                "phase": "starting",
+                "progress": 0.05,
+                "message": "正在启动任务…",
+                "logs": [],
+                "ok": True,
+                "error": "",
+            }
+            self.last_activity = time.monotonic()
+
+        if kind == "check":
+            t = threading.Thread(target=self._run_check_job, daemon=True)
+        elif kind == "install":
+            t = threading.Thread(
+                target=self._run_install_job,
+                args=(kwargs.get("packages") or [],),
+                daemon=True,
+            )
+        elif kind == "rollback_boot":
+            t = threading.Thread(target=self._run_rollback_boot_job, daemon=True)
+        else:
+            with self.lock:
+                self.job["active"] = False
+            return {"ok": False, "error": f"未知任务类型: {kind}"}
+
+        t.start()
+        return {"ok": True, "started": kind}
+
+    def handle_set_config(self, req: dict) -> dict:
+        with self.lock:
+            cfg = dict(self.config)
+            if "mirror_prefix" in req:
+                cfg["mirror_prefix"] = validate_mirror_prefix(str(req["mirror_prefix"]))
+            if "custom_repo_url" in req:
+                cfg["custom_repo_url"] = validate_custom_repo_url(str(req["custom_repo_url"]))
+            if "auto_check_enabled" in req:
+                cfg["auto_check_enabled"] = bool(req["auto_check_enabled"])
+            if "check_interval_hours" in req:
+                hrs = int(req["check_interval_hours"])
+                if hrs not in (1, 3, 6, 12, 24, 168):
+                    raise ValueError("不支持的检查间隔")
+                cfg["check_interval_hours"] = hrs
+            if "include_new_packages" in req:
+                cfg["include_new_packages"] = bool(req["include_new_packages"])
+            if "sig_level" in req:
+                sl = str(req["sig_level"])
+                if sl not in ALLOWED_SIG_LEVELS:
+                    raise ValueError(f"非法 SigLevel: {sl}")
+                cfg["sig_level"] = sl
+            self.config = cfg
+            self._save_config()
+            self._write_pacman_files()
+            self._sync_timer_dropin()
+        return self.build_status_payload()
+
+    def _sync_timer_dropin(self) -> None:
+        try:
+            hrs = int(self.config.get("check_interval_hours", 6))
+            dropin_dir = Path("/etc/systemd/user/tb-update-check.timer.d")
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            dropin = dropin_dir / "10-interval.conf"
+            dropin.write_text(
+                f"[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec={hrs}h\n",
+                encoding="utf-8",
+            )
+            os.chmod(dropin, 0o644)
+        except OSError:
+            pass
+
+    def handle_client(self, conn: socket.socket) -> None:
+        self.last_activity = time.monotonic()
+        allowed, uid, uname = verify_peer_wheel(conn)
+        if not allowed:
+            try:
+                conn.sendall(
+                    (json.dumps({"ok": False, "error": f"权限不足 (uid={uid})"}, ensure_ascii=False) + "\n").encode()
+                )
+            except OSError:
+                pass
+            conn.close()
+            return
+
+        keep_open = False
+        try:
+            conn.settimeout(15.0)
+            data = b""
+            while b"\n" not in data and len(data) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            line = data.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            if not line:
+                return
+            req = json.loads(line)
+            cmd = req.get("cmd", "")
+
+            if cmd == "status":
+                resp = self.build_status_payload()
+            elif cmd == "check":
+                resp = self.start_job("check")
+            elif cmd == "install":
+                resp = self.start_job("install", packages=req.get("packages") or [])
+            elif cmd == "rollback_boot":
+                resp = self.start_job("rollback_boot")
+            elif cmd == "set_config":
+                resp = self.handle_set_config(req)
+            elif cmd == "reboot":
+                subprocess.Popen(["systemctl", "reboot"])
+                resp = {"ok": True, "rebooting": True}
+            elif cmd == "subscribe":
+                conn.settimeout(None)
+                with self.lock:
+                    self.subscribers.append(conn)
+                init_ev = {"event": "snapshot", "status": self.build_status_payload()}
+                conn.sendall((json.dumps(init_ev, ensure_ascii=False) + "\n").encode("utf-8"))
+                keep_open = True
+                # Keep blocking until client disconnects
+                while not self.stop_event.is_set():
+                    r, _, _ = select.select([conn], [], [], 2.0)
+                    if r:
+                        peek = conn.recv(64)
+                        if not peek:
+                            break
+                with self.lock:
+                    if conn in self.subscribers:
+                        self.subscribers.remove(conn)
+                return
+            else:
+                resp = {"ok": False, "error": f"未知命令: {cmd}"}
+
+            conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall(
+                    (json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n").encode("utf-8")
+                )
+            except OSError:
+                pass
+        finally:
+            if not keep_open:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            else:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _open_server_socket(self) -> socket.socket:
+        if self.systemd_socket and int(os.environ.get("LISTEN_FDS", "0")) >= 1:
+            return socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+        SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if SOCKET_PATH.exists():
+            SOCKET_PATH.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(SOCKET_PATH))
+        try:
+            wheel_gid = grp.getgrnam("wheel").gr_gid
+            os.chown(SOCKET_PATH, 0, wheel_gid)
+        except KeyError:
+            pass
+        os.chmod(SOCKET_PATH, 0o660)
+        srv.listen(16)
+        return srv
+
+    def serve_forever(self) -> int:
+        srv = self._open_server_socket()
+        srv.settimeout(2.0)
+
+        def _on_sig(signum, frame):
+            self.stop_event.set()
+
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    t = threading.Thread(target=self.handle_client, args=(conn,), daemon=True)
+                    t.start()
+                except socket.timeout:
+                    if self.systemd_socket:
+                        with self.lock:
+                            busy = self.job["active"] or bool(self.subscribers)
+                            idle = time.monotonic() - self.last_activity
+                        if not busy and idle > IDLE_TIMEOUT_SEC:
+                            break
+        finally:
+            srv.close()
+            if not self.systemd_socket and SOCKET_PATH.exists():
+                SOCKET_PATH.unlink(missing_ok=True)
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TB710FU System Updater privileged daemon")
+    parser.add_argument("--systemd-socket", action="store_true", help="Use systemd socket activation (fd 3)")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        print("tb-updaterd must run as root", file=sys.stderr)
+        return 1
+    daemon = UpdaterDaemon(systemd_socket=args.systemd_socket)
+    return daemon.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

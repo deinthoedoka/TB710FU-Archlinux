@@ -1,0 +1,171 @@
+#!/bin/bash
+# TB710FU 音频压力测试（安全版）
+#
+# ⚠️ 为什么需要这个工具
+# --------------------
+# 2026-11-24 我给 libgvc 补丁做压力测试时，用
+#     pactl set-card-profile alsa_card.platform-sound off
+# 反复切档位，结果 WirePlumber 把这个 "off" **持久化**写进了
+#     ~/.local/state/wireplumber/default-profile
+# 于是重启后依然无声，Audio 里只剩「虚拟输出」(auto_null)，
+# gsd-media-keys 报 "Unable to get default sink"，看起来像驱动坏了。
+#
+# 结论：`pactl set-card-profile ... off` 不是临时静音，是**永久改配置**。
+#       任何测试都不能直接用它。
+#
+# 本工具的做法
+# ------------
+# 用 WirePlumber 重启 + 节点挂起/恢复 + 反复读 card info 来制造扰动，
+# 全程不碰 card profile。测试结束自动校验 default-profile 是否被污染。
+#
+# 用法：
+#   tb-audio-stress            # 默认 10 轮
+#   tb-audio-stress 20         # 指定轮数
+#   tb-audio-stress --check    # 只检查状态，不做扰动
+set -uo pipefail
+
+ROUNDS=10
+MODE=stress
+
+for arg in "$@"; do
+    case "$arg" in
+        --check) MODE=check ;;
+        -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) [[ "$arg" =~ ^[0-9]+$ ]] && ROUNDS="$arg" || { echo "未知参数: $arg" >&2; exit 2; } ;;
+    esac
+done
+
+STATE_DIR="$HOME/.local/state/wireplumber"
+PROFILE_FILE="$STATE_DIR/default-profile"
+CARD="alsa_card.platform-sound"
+EXPECTED_SINK="alsa_output.platform-sound.pro-output-0"
+
+pass=0
+fail=0
+ok()   { echo "  ✓ $*"; pass=$((pass+1)); }
+bad()  { echo "  ✗ $*"; fail=$((fail+1)); }
+
+run() { XDG_RUNTIME_DIR="/run/user/$(id -u)" "$@"; }
+
+check_profile_file() {
+    # 正常状态：只有 [default-profile] 段头，没有任何 <card>=off 之类的内容
+    if [ ! -f "$PROFILE_FILE" ]; then
+        ok "default-profile 不存在（等同默认）"
+        return
+    fi
+    local body
+    body=$(grep -v '^\[' "$PROFILE_FILE" | grep -v '^[[:space:]]*$' || true)
+    if [ -z "$body" ]; then
+        ok "default-profile 干净（只有段头）"
+    else
+        bad "default-profile 被污染，内容： $body"
+        echo "     修法: printf '[default-profile]\\n' > $PROFILE_FILE && systemctl --user restart wireplumber"
+    fi
+}
+
+check_sinks() {
+    local out
+    out=$(run wpctl status 2>/dev/null | sed -n '/Sinks:/,/Sources:/p')
+    if echo "$out" | grep -q "虚拟输出"; then
+        bad "只找到「虚拟输出」(auto_null) —— 说明 card profile 是 off"
+    elif echo "$out" | grep -qi "TB710FU\|pro-output-0\|扬声器"; then
+        ok "扬声器 sink 存在"
+    else
+        bad "没有找到扬声器 sink"
+        echo "$out" | sed 's/^/     /'
+    fi
+}
+
+check_card_available() {
+    local prof
+    prof=$(run pactl list cards 2>/dev/null | sed -n 's/^\s*Active Profile:\s*//p' | head -n1)
+    case "$prof" in
+        "")       bad "读不到 Active Profile（pulse 未就绪？）" ;;
+        off)      bad "Active Profile = off（会被持久化，正是要避免的状态）" ;;
+        pro-audio) ok "Active Profile = pro-audio" ;;
+        *)        ok "Active Profile = $prof" ;;
+    esac
+}
+
+do_check() {
+    echo "音频状态检查："
+    check_profile_file
+    check_sinks
+    check_card_available
+}
+
+# ── --check 模式 ────────────────────────────────────────────────
+if [ "$MODE" = check ]; then
+    do_check
+    [ "$fail" -eq 0 ] && { echo; echo "结论：正常"; exit 0; }
+    echo; echo "结论：有问题（$fail 项）"; exit 1
+fi
+
+# ── 压力测试 ────────────────────────────────────────────────────
+echo "音频压力测试（$ROUNDS 轮，不碰 card profile）"
+echo "基线检查："
+do_check
+echo
+
+PID0=$(pgrep -x gnome-shell 2>/dev/null || echo "")
+echo "gnome-shell PID 基线: ${PID0:-<无>}"
+echo
+
+for i in $(seq 1 "$ROUNDS"); do
+    printf "[%d/%d] " "$i" "$ROUNDS"
+
+    case $((i % 3)) in
+        0)
+            # 重启 wireplumber：制造 card 变更通知（GVC 最容易崩的时机）
+            run systemctl --user restart wireplumber >/dev/null 2>&1
+            echo -n "restart wireplumber  "
+            ;;
+        1)
+            # 反复读 card info：触发 pa_context_get_card_info_by_index 回调
+            run pactl list cards >/dev/null 2>&1
+            run wpctl status >/dev/null 2>&1
+            echo -n "poll card info       "
+            ;;
+        2)
+            # 挂起/恢复 sink（安全，不持久化）
+            local_id=$(run pactl list short sinks 2>/dev/null | awk 'NR==1{print $1}')
+            if [ -n "${local_id:-}" ]; then
+                run pactl suspend-sink "$local_id" 1 >/dev/null 2>&1
+                sleep 1
+                run pactl suspend-sink "$local_id" 0 >/dev/null 2>&1
+                echo -n "suspend/resume sink  "
+            else
+                echo -n "poll (no sink)       "
+            fi
+            ;;
+    esac
+
+    sleep 2
+    shell_now=$(pgrep -x gnome-shell 2>/dev/null || echo "")
+    if [ -n "$PID0" ] && [ "$shell_now" != "$PID0" ]; then
+        echo "→ ✗ gnome-shell 重启了（崩了）"
+        bad "第 $i 轮后 gnome-shell PID 从 $PID0 变成 $shell_now"
+        PID0="$shell_now"
+    else
+        echo "→ ok"
+    fi
+done
+
+echo
+echo "测试后检查："
+do_check
+
+echo
+echo "崩溃检查（近 3 分钟）："
+if XDG_RUNTIME_DIR="/run/user/$(id -u)" timeout 10 coredumpctl list --since "3 minutes ago" 2>/dev/null | grep -qi gnome-shell; then
+    bad "有新的 gnome-shell coredump"
+else
+    ok "无新的 gnome-shell coredump"
+fi
+
+echo
+echo "──────────────────────────────"
+echo "通过 $pass 项，失败 $fail 项"
+[ "$fail" -eq 0 ] && { echo "结论：全部正常"; exit 0; }
+echo "结论：有失败项"
+exit 1

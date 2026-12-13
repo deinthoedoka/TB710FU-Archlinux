@@ -1,0 +1,4 @@
+80467805583f81fc0c0feefa09d968e31e9659cb2ca8d295882c229bb6b26b5a  usr/local/sbin/tb-wifi-resume
+91f08ee6ffeb9f7bd9e27f03bc779c71786cd00ea99fff2450774a8b3fd1abf0  usr/lib/systemd/system-sleep/tb-wifi-suspend
+5eef396e6d8e8d4cc8998c76f4060528146a169cfb607e94d8fe881efcf32d91  usr/lib/systemd/system-sleep/tb-ufs-recover
+3032cdd66871f26dbffc7dddd8b9c1292dc4a589d6ae8ded40eef05c21e703ab  usr/local/bin/tb-sleep-sentinel

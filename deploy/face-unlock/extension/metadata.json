@@ -1,0 +1,8 @@
+{
+  "uuid": "tb-face-unlock@tb710fu",
+  "name": "TB710FU Face Unlock",
+  "description": "Face recognition direct unlock on the GNOME lock screen",
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1
+}

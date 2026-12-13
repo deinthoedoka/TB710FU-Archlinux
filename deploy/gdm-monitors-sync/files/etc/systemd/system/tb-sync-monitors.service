@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync user monitors.xml to /etc/xdg/monitors.xml for GDM
+ConditionPathExists=/home/alarm/.config/monitors.xml
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tb-sync-monitors

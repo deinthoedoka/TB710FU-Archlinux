@@ -1,0 +1,10 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/office6/addons/cef/libm.so.6
+
+[Action]
+Description = Removing WPS's bundled old libm.so.6 (breaks embedded CEF on glibc >= 2.38)
+When = PostTransaction
+Exec = /usr/local/bin/tb-wps-cef-fix

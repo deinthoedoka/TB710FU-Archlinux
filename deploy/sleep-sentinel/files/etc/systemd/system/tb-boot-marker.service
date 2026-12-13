@@ -1,0 +1,16 @@
+[Unit]
+Description=TB710FU boot marker (previous boot tail + bootloader reset reason)
+Documentation=file:/usr/share/doc/tb710fu-sleep-sentinel/README.md
+After=local-fs.target systemd-journald.service
+Wants=systemd-journald.service
+ConditionPathIsReadWrite=/var/log
+ConditionPathExists=/usr/local/bin/tb-boot-marker
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tb-boot-marker
+RemainAfterExit=yes
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

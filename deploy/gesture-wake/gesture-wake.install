@@ -1,0 +1,57 @@
+_deploy_gesture_wake() {
+    local kver="7.2.6-tb710fu"
+    local src="/usr/share/tb710fu/gesture-wake"
+    local moddir="/lib/modules/$kver"
+    local bk="/var/backups/tb710fu-gesture"
+    mkdir -p "$bk"
+
+    local m="kernel/drivers/gpu/drm/panel/panel-nt36532-wqhd-dual-dsi-dsc.ko"
+    if [ -f "$moddir/$m" ] && [ ! -f "$bk/panel-nt36532-wqhd-dual-dsi-dsc.pre-gesture" ]; then
+        cp -f "$moddir/$m" "$bk/panel-nt36532-wqhd-dual-dsi-dsc.pre-gesture" || true
+    fi
+    install -Dm0644 "$src/modules/$m" "$moddir/$m"
+    depmod -a "$kver" || true
+
+    install -Dm0644 "$src/tb-gesture-wake.service" /usr/lib/systemd/system/tb-gesture-wake.service
+    install -Dm0644 "$src/org.gnome.shell.extensions.tb-double-tap.gschema.xml" \
+      /usr/share/glib-2.0/schemas/org.gnome.shell.extensions.tb-double-tap.gschema.xml
+    glib-compile-schemas /usr/share/glib-2.0/schemas/ 2>/dev/null || true
+
+    # 部署 DING 空白桌面双击熄屏补丁（精准避开图标与弹窗，避开 pacman 文件归属冲突）
+    local ding_dir="/usr/share/gnome-shell/extensions/ding@rastersoft.com/app"
+    local ding_dst="$ding_dir/desktopGrid.js"
+    if [ -d "$ding_dir" ] && [ -f "$src/ding/desktopGrid.js" ]; then
+        if [ -f "$ding_dst" ] && [ ! -f "$bk/desktopGrid.js.pre-dt" ]; then
+            cp -a "$ding_dst" "$bk/desktopGrid.js.pre-dt" || true
+        fi
+        install -m 0644 "$src/ding/desktopGrid.js" "$ding_dst.new"
+        mv -f "$ding_dst.new" "$ding_dst"
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable --quiet --now tb-gesture-wake.service 2>/dev/null || true
+        systemctl try-restart tb-gesture-wake.service 2>/dev/null || true
+
+        # 热重启 DING 子进程以立即加载新版 desktopGrid.js
+        pkill -TERM -f '^gjs -m /usr/share/gnome-shell/extensions/ding@rastersoft.com/app/ding.js' 2>/dev/null || true
+
+        # 为当前活动桌面用户启用兜底扩展 tb-double-tap@tb710fu（兼顾 OOBE 自定义用户名）
+        for bus in /run/user/*/bus; do
+            [ -S "$bus" ] || continue
+            local uid user
+            uid=$(basename "$(dirname "$bus")")
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            [ "$uid" -ge 1000 ] || continue
+            user=$(id -nu "$uid" 2>/dev/null || true)
+            [ -n "$user" ] || continue
+            runuser -u "$user" -- env \
+                XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+                gnome-extensions enable tb-double-tap@tb710fu 2>/dev/null || true
+        done
+    fi
+    echo "  [gesture-wake] 双击亮屏/双击空白桌面挂起（含 DING 避让补丁）与面板模块已部署。"
+}
+post_install() { _deploy_gesture_wake; }
+post_upgrade() { _deploy_gesture_wake; }

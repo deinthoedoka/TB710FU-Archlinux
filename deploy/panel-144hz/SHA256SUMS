@@ -1,0 +1,6 @@
+8ed253d6707daecdf171ce53da179ae842cd21da45493a19a8e68a08973880e9  files/etc/modprobe.d/tb-panel-144hz.conf
+60ef01a7ef5b11aff283bede84fa930fad578ab9fa6be669f818dcbda93f0998  files/usr/lib/modules/7.2.6-tb710fu/kernel/drivers/gpu/drm/panel/panel-nt36532-wqhd-dual-dsi-dsc.ko
+83db66c3ae0f0156fd656a67349faa560a55b1651ebec546c7e76bbe2087cf8b  install.sh
+cdf61b8ec012dcf96e2d2efbc07b3fb6ca21c3ec802116578d6302dd5e3aabc5  panel-144hz.patch
+498793bf6e3ec4e8019ea849ef800df5a40ee9113546e87634165459e41a916f  README.md
+2befa126730307d0be9b4fdef1ba37389a4c6e4bcee31613c12035139795b733  src/panel-nt36532-wqhd-dual-dsi-dsc.c

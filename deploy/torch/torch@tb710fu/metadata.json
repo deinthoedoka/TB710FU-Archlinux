@@ -1,0 +1,12 @@
+{
+  "uuid": "torch@tb710fu",
+  "name": "TB710FU 手电筒",
+  "description": "快捷设置网格里的手电筒开关（自动旋转旁边的位置），开启后屏幕亮度滑块下方出现可拖的亮度条。未开启时亮度条置灰。60 秒自动熄灭。",
+  "shell-version": [
+    "51"
+  ],
+  "session-modes": [
+    "user"
+  ],
+  "version": 8
+}

@@ -53,7 +53,10 @@ status)
     if [ -n "$value" ] && [ -n "$maximum" ]; then
         echo "当前亮度：$((value * 100 / maximum))%"
     fi
-    [ -f "$profile_file" ] && echo "亮度学习：已记录（tb-als reset-profile 可清除）"
+    if [ -f "$profile_file" ]; then
+        ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$profile_file" 2>/dev/null)
+        echo "亮度学习：已记录 v${ver:-?}（tb-als reset-profile 可清除）"
+    fi
     ;;
 reset-profile|reset)
     rm -f "$profile_file"

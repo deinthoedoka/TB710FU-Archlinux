@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-osk-candidates@tb710fu",
+  "name": "TB710FU OSK Floating Candidates",
+  "description": "Displays Chinese/IME candidate suggestions directly above the on-screen keyboard without squeezing or shrinking the keys.",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "session-modes": ["user"]
+}

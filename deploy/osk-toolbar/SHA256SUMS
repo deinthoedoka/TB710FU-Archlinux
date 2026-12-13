@@ -1,0 +1,4 @@
+b48d314058dff800b2bf20e63a574fa39ae2fdfed9e462edc2c641c90b54b50a  files/usr/share/glib-2.0/schemas/org.gnome.shell.extensions.tb-osk-toolbar.gschema.xml
+8d0841f6315460f18352407f9309835c8582ced51ae8b45962d861d9da8720ea  files/usr/share/gnome-shell/extensions/tb-osk-toolbar@tb710fu.local/extension.js
+addd614ad2f971089c8e3f254bbc1c8d52e045696b3af859674d87e927d5da5c  files/usr/share/gnome-shell/extensions/tb-osk-toolbar@tb710fu.local/metadata.json
+e6693414fe744489af642de8d5d0d63a2843f9e02b0ba1cf39ca5705de119605  files/usr/share/gnome-shell/extensions/tb-osk-toolbar@tb710fu.local/stylesheet.css

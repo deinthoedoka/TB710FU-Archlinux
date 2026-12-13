@@ -1,0 +1,40 @@
+#!/bin/sh
+# Record the Bluetooth adapter power state to /var/lib/tb-bt-state/power.
+#
+# Runs as ExecStop of bluetooth.service: systemd runs ExecStop before killing
+# bluetoothd, so the adapter is still queryable here. systemd-rfkill is
+# masked on this device (it re-applied a stale "WLAN blocked" state and
+# killed a live Wi-Fi link, see repo docs), so nothing else remembers radio
+# state across boots — this file is the state store that
+# tb-bt-state-restore re-applies at boot.
+#
+# If bluetoothd is not reachable (crashed, D-Bus already gone during late
+# shutdown), exit without touching the saved state: "last known state" is
+# the safer answer than "off".
+
+state_dir=/var/lib/tb-bt-state
+out=$(busctl get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered 2>/dev/null)
+if [ $? -ne 0 ]; then
+    logger -t tb-bt-state "save: adapter not reachable, keeping last saved state"
+    exit 0
+fi
+
+case "$out" in
+    "b true")  value=on ;;
+    "b false") value=off ;;
+    *) logger -t tb-bt-state "save: unexpected property '$out', keeping last saved state"; exit 0 ;;
+esac
+
+# The write runs in a subshell: a redirection failure (read-only FS) aborts
+# only the subshell. Bare, it would kill this script with exit 1 and mark
+# bluetooth.service itself as failed — observed 2026-11-17 before the '+'
+# prefix fix landed.
+if (
+    mkdir -p "$state_dir" &&
+    printf '%s\n' "$value" > "$state_dir/.power.new" &&
+    mv "$state_dir/.power.new" "$state_dir/power"
+) 2>/dev/null; then
+    logger -t tb-bt-state "save: Powered=$value"
+else
+    logger -t tb-bt-state "save: FAILED to write $state_dir/power (read-only FS? drop-in needs '+' prefix)"
+fi

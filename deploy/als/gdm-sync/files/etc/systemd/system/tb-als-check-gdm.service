@@ -1,0 +1,18 @@
+[Unit]
+Description=Clear crash-protection disable-user-extensions flag from GDM greeter dconf
+Documentation=file:///usr/local/bin/tb-als-check-gdm
+# 必须在 greeter 启动之前清干净，否则 GDM 的 user-db 会覆盖 system-db 配置。
+# 注意：绝对不能写 After=gdm.service —— 本单元挂在 multi-user.target 上，
+# 而 gdm.service 排在 multi-user.target 之后，那样会构成启动循环
+# （实测会导致 "Transaction order is cyclic" 把整机启动卡死）。
+Before=gdm.service
+ConditionPathExists=/var/lib/gdm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tb-als-check-gdm
+# dconf 写入失败不应阻塞开机
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

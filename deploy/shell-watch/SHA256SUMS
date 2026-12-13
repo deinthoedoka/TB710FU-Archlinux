@@ -1,0 +1,4 @@
+ca2194bca8d4b3ebb4069172b248c30a9acf3b953afe38518ce3d5c81db32965  files/usr/local/lib/tb-shell-trace.c
+2da4aa4366133201b78fc7c1706d09bc964304c08babbd85f1880e02ea24a675  files/usr/local/bin/tb-shell-watch
+df690051ff7c75c74c80f460a1ae33594057fa742e546a52804eea57d79632b3  files/etc/systemd/system/tb-shell-watch.service
+3c2022e025db8ddebe9ca33bcc64fd065d0eec498a213997e7c66eda358d6dd0  files/etc/systemd/user/org.gnome.Shell@user.service.d/50-tb-shell-trace.conf

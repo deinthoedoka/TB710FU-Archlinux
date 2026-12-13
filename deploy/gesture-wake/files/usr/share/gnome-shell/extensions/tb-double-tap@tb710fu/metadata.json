@@ -1,0 +1,8 @@
+{
+  "uuid": "tb-double-tap@tb710fu",
+  "name": "TB710FU Double Tap Sleep",
+  "description": "Double-tap an empty desktop area to lock the session and turn the screen off (desktop only)",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "version": 1
+}

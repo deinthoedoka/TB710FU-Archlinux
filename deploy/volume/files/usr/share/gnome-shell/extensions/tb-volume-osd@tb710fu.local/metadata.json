@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-volume-osd@tb710fu.local",
+  "name": "TB710FU Vertical Volume OSD",
+  "description": "把音量 OSD 从屏幕底部横向移到屏幕右侧竖向显示。",
+  "shell-version": ["51"],
+  "version": 1
+}

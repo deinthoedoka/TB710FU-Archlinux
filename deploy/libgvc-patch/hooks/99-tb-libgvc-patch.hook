@@ -1,0 +1,13 @@
+[Trigger]
+# gnome-shell 升级会覆盖 libgvc.so，升级后必须重新打补丁，
+# 否则会退回到「card 无 active_profile 时 gnome-shell 段错误」的状态。
+Operation = Upgrade
+Operation = Install
+Type = Package
+Target = gnome-shell
+
+[Action]
+Description = Re-applying TB710FU libgvc.so null-deref patch...
+When = PostTransaction
+Exec = /usr/local/lib/tb/libgvc-patch-apply --quiet
+NeedsTargets

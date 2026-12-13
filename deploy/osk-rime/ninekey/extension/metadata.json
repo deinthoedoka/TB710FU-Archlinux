@@ -1,0 +1,10 @@
+{
+  "uuid": "tb-osk-ninekey@tb710fu",
+  "name": "IBus OSK Optimization (tb710fu nine-key fork)",
+  "description": "Fork of IBus OSK Optimization v9.1: Pinyin composition, IBus candidates and paging on the GNOME OSK, a fixed Chinese/English toggle for IBus Rime, plus an opt-in nine-key (T9) layout served from a G_RESOURCE_OVERLAYS directory.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 10,
+  "url": "https://github.com/adogecheems/ibus-osk-optimization"
+}

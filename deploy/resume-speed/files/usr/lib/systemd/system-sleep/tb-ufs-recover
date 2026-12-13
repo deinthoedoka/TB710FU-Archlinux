@@ -1,0 +1,35 @@
+#!/bin/sh
+# TB710FU: s2idle 唤醒偶发 UFS 控制器不回来（全盘 DID_ERROR）。
+# 唤醒后探一下盘；不通就发 SCSI host reset，让 ufshcd 重新初始化链路。
+# 使用后台 dd + 50ms 细粒度轮询：盘正常时 ~50ms 返回不阻塞亮屏；
+# 真遇 UFS 卡死进入 D 状态时，主进程不会被 wait 死锁，6 秒后照常触发 host_reset。
+logger -t tb-ufs-recover "hook: $1"
+[ "$1" = "post" ] || exit 0
+
+tmp=/run/tb-ufs-probe.$$
+rm -f "$tmp"
+(
+	if dd if=/dev/sda of=/dev/null bs=4096 count=1 iflag=direct 2>/dev/null; then
+		echo ok > "$tmp"
+	else
+		echo fail > "$tmp"
+	fi
+) &
+i=0
+while [ "$i" -lt 120 ] && [ ! -s "$tmp" ]; do
+	sleep 0.05
+	i=$((i + 1))
+done
+res=$(cat "$tmp" 2>/dev/null || echo timeout)
+rm -f "$tmp"
+logger -t tb-ufs-recover "probe: $res (polls=$i)"
+
+if [ "$res" != "ok" ]; then
+	echo on > /sys/bus/platform/devices/1d84000.ufshc/power/control 2>/dev/null
+	echo 1 > /sys/class/scsi_host/host0/host_reset 2>/dev/null
+	logger -t tb-ufs-recover "host_reset issued"
+	sleep 3
+	mount -o remount,rw / 2>/dev/null
+	echo on > /sys/block/sda/device/power/control 2>/dev/null
+fi
+exit 0

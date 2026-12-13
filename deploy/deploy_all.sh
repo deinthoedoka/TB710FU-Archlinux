@@ -11,10 +11,20 @@ KEY=${TB_SSH_KEY:-$HOME/.ssh/id_ed25519}
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
           -o BatchMode=yes -o ConnectTimeout=10)
 
-echo "== system extras (modprobe, udev, UFS PM, volume keys, fonts)"
+echo "== system extras (modprobe, udev, UFS PM, fonts)"
 ssh "${SSH_OPTS[@]}" root@"$H" 'rm -rf /root/tb-system && mkdir -p /root/tb-system'
 scp "${SSH_OPTS[@]}" -r "$D/system/." root@"$H":/root/tb-system/
 ssh "${SSH_OPTS[@]}" root@"$H" 'bash /root/tb-system/install_system_extras.sh'
+
+echo "== volume keys (native direction) + right-side vertical OSD"
+ssh "${SSH_OPTS[@]}" root@"$H" 'rm -rf /root/tb-volume && mkdir -p /root/tb-volume'
+scp "${SSH_OPTS[@]}" -r "$D/volume/." root@"$H":/root/tb-volume/
+ssh "${SSH_OPTS[@]}" root@"$H" 'sh /root/tb-volume/install.sh'
+
+echo "== gnome-shell crash forensics (relocation canary + page-op probe)"
+ssh "${SSH_OPTS[@]}" root@"$H" 'rm -rf /root/tb-shell-watch && mkdir -p /root/tb-shell-watch'
+scp "${SSH_OPTS[@]}" -r "$D/shell-watch/." root@"$H":/root/tb-shell-watch/
+ssh "${SSH_OPTS[@]}" root@"$H" 'sh /root/tb-shell-watch/install.sh'
 
 echo "== automatic brightness"
 bash "$D/als/deploy_tb_als_v4.sh" "$H"

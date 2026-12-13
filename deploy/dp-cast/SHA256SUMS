@@ -1,0 +1,14 @@
+de8edb3c29c8e5f13a542dfb65a760970f0ccc773a0a32efc0b8c9ee6576a6dc  files/etc/systemd/user/tb-dp-mirror.service
+3611c97dc3fe81086216559d093db31b4243bb57b572a5d22dcd63247a32f333  files/usr/local/bin/tb-dp-cast
+a17bc22efe51266890b8986fb02806ae6f0b648a17551b6fcf27c656fdd91356  files/usr/local/bin/tb-dp-mirror
+d8f48f472e2b20fad49a8800d2f9e56f9b15729753b4bd9cfdc66d7195c09ea0  files/usr/local/sbin/tb-dp-ctl
+9797e79071ded6eedb102d98058ceb3b494ff730c692f01ba512bbea7d61307a  files/usr/share/gnome-shell/extensions/ding@rastersoft.com/app/desktopManager.js
+671d176c9b74398d789d3fe9a1bee45384f4d16fdfc20f19f06cbc1e0fdcc6af  files/usr/share/gnome-shell/extensions/tb-dp-cast@tb710fu/extension.js
+a1728aff3ffb1bcc3d7d24dc837e010361556fa094c9c3382a0bfef0487725a4  files/usr/share/gnome-shell/extensions/tb-dp-cast@tb710fu/metadata.json
+b6100a94568b9e10ed2d171c16707de129cb86ee879db7ce4c4211f67ab8ed27  kernel-patch/0001-phy-qcom-qmp-combo-fix-dp-only-usb-resume-and-pipe-clk.patch
+c631eed481f270b0a6ab38cce58e71d4ff252ea84c71d75e6400531f5b449dcc  kernel-patch/0002-drm-msm-dp-reinit-phy-on-suspend-resume-when-plugged.patch
+8416f248c89705cfc8e39c58ea27c9f608ea682a6e6f2db7f988d22ab02a97d7  kernel-patch/dp_display.c.orig
+736314954f47a1dd47f46dda4eba4ab9c53afe3cce90d66ba2ec076fa00b1c89  kernel-patch/Image
+9caecdbfb6dc7df32c82bf01907ca8f20e80165b16a977bcb4b9db8ca35de3c6  kernel-patch/msm.ko
+76c68d618de56c49d3d4e73af65e225eb19c1a2c4b51687a927480f9f18f0e33  kernel-patch/phy-qcom-qmp-combo.c.orig
+8c93e16e15c95865cd7a3445f5c3325a20985aed689829f21be46246caef8e42  patches/0001-ding-follow-primary-monitor.patch

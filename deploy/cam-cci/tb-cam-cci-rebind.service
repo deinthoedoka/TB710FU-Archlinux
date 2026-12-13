@@ -1,0 +1,18 @@
+[Unit]
+Description=TB710FU camera CCI rebind (works around boot deferred-probe race)
+Documentation=https://github.com/fakerUZI/tb710fu-repair-catalog
+# Only meaningful once the CCI + CAMCC modules are in; if CCI isn't loaded this is a no-op.
+After=systemd-modules-load.service local-fs.target
+Before=display-manager.service
+ConditionPathExists=/sys/bus/platform/drivers/i2c-qcom-cci
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/tb-cam-cci-rebind
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

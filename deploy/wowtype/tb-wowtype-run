@@ -1,0 +1,29 @@
+#!/bin/bash
+# tb-wowtype-run —— 用 fcitx5 的 IM 模块启动一个程序
+#
+# 在「并存模式」下，GNOME 层的输入法仍是 ibus（供触屏屏幕键盘），
+# 但如果你想让某个程序用 WowType 打字，就用这个包一层：
+#
+#   tb-wowtype-run gnome-text-editor
+#   tb-wowtype-run firefox
+#
+# 它做的事就是注入三个环境变量，让该程序用 fcitx5 的前端而不是 ibus 的。
+
+if [ $# -eq 0 ]; then
+  echo "用法: tb-wowtype-run <程序> [参数...]" >&2
+  exit 1
+fi
+
+# fcitx5 没跑就先拉起来
+if ! pgrep -f '^/usr/bin/fcitx5' >/dev/null; then
+  echo "fcitx5 没在运行，先执行: tb-ime-switch wowtype" >&2
+  exit 1
+fi
+
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+export SDL_IM_MODULE=fcitx
+export GLFW_IM_MODULE=ibus   # GLFW 只认 ibus，保持原样
+
+exec "$@"

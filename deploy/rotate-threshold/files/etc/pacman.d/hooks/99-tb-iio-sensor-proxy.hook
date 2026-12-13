@@ -1,0 +1,10 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/iio-sensor-proxy
+
+[Action]
+Description = Restoring TB710FU patched iio-sensor-proxy (SSC + rotation hysteresis/debounce)
+When = PostTransaction
+Exec = /usr/bin/install -m 0755 /usr/local/lib/tb-iio-sensor-proxy /usr/lib/iio-sensor-proxy

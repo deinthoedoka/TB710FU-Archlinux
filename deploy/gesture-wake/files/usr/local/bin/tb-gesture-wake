@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""TB710FU 双击亮屏/双击熄屏守护进程。
+
+职责（锁屏/熄屏/点亮本身复用 tb-power-key / tb-cover-daemon 的已验证路径）：
+
+1. 把「双击亮屏」开关同步到内核：
+   - /proc/gesture_control：NT36532 驱动的手势开关（挂起时进手势模式，
+     FW 识别双击后上报 KEY_WAKEUP，logind 不管它，mutter 当作输入活动
+     原生解除 DPMS）；
+   - /sys/module/panel_nt36532_wqhd_dual_dsi_dsc/parameters/gesture_keepalive：
+     面板驱动参数。置 1 后熄屏（DRM disable+unprepare）不再断面板电轨，
+     触片（吃面板轨）带着固件活着，才能在黑屏/挂起中识别双击。
+     面板模块可能在本服务之后才加载（softdep），缺文件就定时重试。
+
+2. 控制套接字 /run/tb-gesture-wake/control.sock（0666，GNOME 设置注入的
+   libtb-settings-gesture.so 和桌面双击扩展都从这里走）：
+     GET            -> 单行 JSON：{"wake":bool,"kernel":{"gesture":bool,"keepalive":bool}}
+     SET wake 0|1   -> 应用并持久化
+     SLEEP          -> 锁屏（ScreenSaver.Lock，失败回退 loginctl lock-sessions）
+                       等锁屏动作完成后再 PowerSaveMode=1 熄屏
+                       （照搬 tb-power-key：熄屏插进锁屏动画中间会把
+                       _lockDialogGroup 冻在屏幕外，转屏后解锁假死）
+
+3. 唤醒兜底：监听触屏 evdev 的 KEY_WAKEUP（内核手势唤醒）。1 秒后
+   PowerSaveMode 还是 1 就用 uinput 虚拟设备再注入一次（与 tb-cover-daemon
+   的开盖唤醒同款）；mutter 原生路径正常时这步是空操作。
+
+配置 /var/lib/tb-gesture-wake/config.json：{"wake": true}。
+"""
+
+import fcntl
+import json
+import os
+import pwd
+import struct
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+CONFIG_DIR = "/var/lib/tb-gesture-wake"
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+RUN_DIR = "/run/tb-gesture-wake"
+SOCK_PATH = os.path.join(RUN_DIR, "control.sock")
+
+GESTURE_PROC = "/proc/gesture_control"
+KEEPALIVE_PARAM = ("/sys/module/panel_nt36532_wqhd_dual_dsi_dsc"
+                   "/parameters/gesture_keepalive")
+
+MUTTER_CONFIG = "org.gnome.Mutter.DisplayConfig"
+MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+SCREENSAVER = "org.gnome.ScreenSaver"
+SCREENSAVER_PATH = "/org/gnome/ScreenSaver"
+SCREENSAVER_IFACE = "org.gnome.ScreenSaver"
+
+KEY_WAKEUP = 143
+EV_KEY = 0x01
+EV_SYN = 0x00
+INPUT_EVENT = struct.Struct("llHHi")
+UI_DEV_SETUP = 0x405C5503
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_CREATE = 0x5501
+TOUCH_DEVICE_NAMES = ("TB710FU TouchScreen", "NVTCapacitiveTouchScreen", "NVT-ts")
+WAKE_RECHECK_MS = 1000
+PARAM_RETRY_S = 3
+SLEEP_MAX_MS = 3000  # 锁屏+熄屏的总超时；超过就放弃本次熄屏
+
+
+def log(message):
+    print(f"[tb-gesture-wake] {message}", flush=True)
+
+
+def unwrap(value):
+    """GetAll 返回的 a{sv} 值：可能是 GVariant 也可能已解包，统一取标量。"""
+    try:
+        if hasattr(value, "unpack"):
+            value = value.unpack()
+    except Exception:  # noqa: BLE001
+        pass
+    return value
+
+
+def write_text(path, text):
+    try:
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write(text)
+        return True
+    except OSError as error:
+        log(f"write {path} <- {text!r} failed: {error}")
+        return False
+
+
+class SessionBus:
+    """root 守护进程连图形会话用户的 session bus（/run/user/<uid>/bus）。
+
+    uid 通过 login1 的活动会话动态发现；调用失败时重连。
+    """
+
+    def __init__(self):
+        self._uid = None
+        self._conn = None
+        self._system = None
+
+    @property
+    def system(self):
+        if self._system is None:
+            self._system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        return self._system
+
+    def _find_graphical_uid(self):
+        try:
+            res = self.system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None, None, Gio.DBusCallFlags.NONE, 1000, None,
+            )
+            best = None
+            for _sid, uid, _name, _seat, obj_path in res.unpack()[0]:
+                try:
+                    info = self.system.call_sync(
+                        "org.freedesktop.login1", obj_path,
+                        PROPERTIES_IFACE, "GetAll",
+                        GLib.Variant("(s)", ["org.freedesktop.login1.Session"]),
+                        None, Gio.DBusCallFlags.NONE, 1000, None,
+                    )
+                    props = info.unpack()[0]
+                    if (unwrap(props.get("Class")) == "user" and
+                            unwrap(props.get("Active"))):
+                        best = uid
+                        if unwrap(props.get("Type")) in ("wayland", "x11"):
+                            return uid
+                except Exception:  # noqa: BLE001
+                    continue
+            return best
+        except Exception:  # noqa: BLE001
+            return None
+
+    def get(self, force_refresh=False):
+        if force_refresh:
+            self._conn = None
+        if self._conn is not None:
+            return self._conn
+        uid = self._find_graphical_uid()
+        if uid is None:
+            uid = 1000
+        gid = pwd.getpwuid(uid).pw_gid
+        orig_euid = os.geteuid()
+        orig_egid = os.getegid()
+        try:
+            if orig_euid == 0 and uid != 0:
+                os.setegid(gid)
+                os.seteuid(uid)
+            self._conn = Gio.DBusConnection.new_for_address_sync(
+                f"unix:path=/run/user/{uid}/bus",
+                (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                 | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION),
+                None, None)
+            self._uid = uid
+            log(f"session bus connected (uid {uid})")
+        except Exception as error:  # noqa: BLE001
+            log(f"session bus connect failed (uid {uid}): {error}")
+            self._conn = None
+        finally:
+            if os.geteuid() != orig_euid:
+                os.seteuid(orig_euid)
+            if os.getegid() != orig_egid:
+                os.setegid(orig_egid)
+        return self._conn
+
+    def invalidate(self):
+        self._conn = None
+
+
+class Waker:
+    """只上报 KEY_WAKEUP 的 uinput 虚拟设备（tb-cover-daemon 同款）。"""
+
+    def __init__(self):
+        self.fd = None
+
+    def open(self):
+        if self.fd is not None:
+            return True
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            log(f"uinput open failed: {error}")
+            return False
+        setup = (struct.pack("HHHH", 0x03, 0x0001, 0x0001, 0x0001)
+                 + b"tb-gesture-wake-wake".ljust(80, b"\0")
+                 + struct.pack("I", 0))
+        try:
+            fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            fcntl.ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+        except OSError as error:
+            log(f"uinput create failed: {error}")
+            os.close(fd)
+            return False
+        self.fd = fd
+        log("wake device tb-gesture-wake-wake ready")
+        return True
+
+    def inject(self):
+        if self.fd is None and not self.open():
+            return
+        try:
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_KEY, KEY_WAKEUP, 1))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+            time.sleep(0.05)
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_KEY, KEY_WAKEUP, 0))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+            log("KEY_WAKEUP injected (fallback)")
+        except OSError as error:
+            log(f"inject failed: {error}")
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+class TouchWakeWatcher:
+    """监听触屏 evdev 上的 KEY_WAKEUP（内核手势唤醒）。"""
+
+    def __init__(self, on_wakeup):
+        self._on_wakeup = on_wakeup
+        self._fd = None
+
+    def start(self):
+        self._open()
+
+    def _find_device(self):
+        found = {}
+        for entry in sorted(os.listdir("/sys/class/input")):
+            if not entry.startswith("event"):
+                continue
+            try:
+                with open(f"/sys/class/input/{entry}/device/name",
+                          encoding="utf-8") as handle:
+                    name = handle.read().strip()
+            except OSError:
+                continue
+            if name in TOUCH_DEVICE_NAMES and name not in found:
+                found[name] = f"/dev/input/{entry}"
+        for preferred in TOUCH_DEVICE_NAMES:
+            if preferred in found:
+                return found[preferred]
+        return None
+
+    def _retry_open(self):
+        self._open()
+        return GLib.SOURCE_REMOVE
+
+    def _open(self):
+        path = self._find_device()
+        if path is None:
+            GLib.timeout_add_seconds(5, self._retry_open)
+            return
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as error:
+            log(f"cannot open {path}: {error}; retrying")
+            GLib.timeout_add_seconds(5, self._retry_open)
+            return
+        self._fd = fd
+        log(f"watching {path} for KEY_WAKEUP")
+        GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN,
+                          self._on_readable)
+
+    def _reopen_soon(self):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        GLib.timeout_add_seconds(2, self._retry_open)
+
+    def _on_readable(self, fd, condition):
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            self._reopen_soon()
+            return GLib.SOURCE_REMOVE
+        try:
+            data = os.read(fd, INPUT_EVENT.size * 64)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError:
+            self._reopen_soon()
+            return GLib.SOURCE_REMOVE
+        for offset in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
+            _sec, _usec, etype, code, value = INPUT_EVENT.unpack_from(data, offset)
+            if etype == EV_KEY and code == KEY_WAKEUP and value == 1:
+                self._on_wakeup()
+        return GLib.SOURCE_CONTINUE
+
+
+class Daemon:
+    def __init__(self):
+        self._bus = SessionBus()
+        self._waker = Waker()
+        self._sleeping = False
+        self._sleep_gen = 0
+        self._param_retry_id = 0
+
+    # ----- 配置与内核开关 -------------------------------------------------
+
+    def load_config(self):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as handle:
+                cfg = json.load(handle)
+            return {"wake": bool(cfg.get("wake", True))}
+        except (OSError, ValueError):
+            return {"wake": True}
+
+    def save_config(self, cfg):
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
+                json.dump(cfg, handle)
+        except OSError as error:
+            log(f"save config failed: {error}")
+
+    def apply_wake(self, wake):
+        """把 wake 开关落到内核；面板参数缺失时返回 False 并由定时器重试。"""
+        gesture_ok = write_text(GESTURE_PROC, "1" if wake else "0")
+        param_ok = write_text(KEEPALIVE_PARAM, "1" if wake else "0")
+        log(f"applied wake={wake} (proc={gesture_ok}, param={param_ok})")
+        return param_ok
+
+    def schedule_param_retry(self, cfg):
+        if self._param_retry_id:
+            return
+        self._param_retry_id = GLib.timeout_add_seconds(
+            PARAM_RETRY_S, self._param_retry_tick, cfg)
+
+    def _param_retry_tick(self, cfg):
+        self._param_retry_id = 0
+        if not cfg["wake"]:
+            return GLib.SOURCE_REMOVE
+        if os.path.exists(KEEPALIVE_PARAM):
+            if not self.apply_wake(True):
+                self.schedule_param_retry(cfg)
+            return GLib.SOURCE_REMOVE
+        # 参数缺失重试是常态（服务先于面板模块加载），降噪：每 10 次记一条
+        self._param_retry_count = getattr(self, "_param_retry_count", 0) + 1
+        if self._param_retry_count % 10 == 1:
+            log("keepalive param missing (retrying; loads with the new "
+                "panel module after reboot)")
+        self.schedule_param_retry(cfg)
+        return GLib.SOURCE_REMOVE
+
+    def set_wake(self, enabled):
+        cfg = {"wake": bool(enabled)}
+        self.save_config(cfg)
+        param_ok = self.apply_wake(cfg["wake"])
+        if cfg["wake"] and not param_ok:
+            self.schedule_param_retry(cfg)
+        return param_ok
+
+    # ----- 会话总线 / 锁屏熄屏 --------------------------------------------
+
+    def _get_power_save_mode(self):
+        conn = self._bus.get()
+        if conn is None:
+            return None
+        try:
+            res = conn.call_sync(
+                MUTTER_CONFIG, MUTTER_PATH, PROPERTIES_IFACE, "Get",
+                GLib.Variant("(ss)", [MUTTER_CONFIG, "PowerSaveMode"]),
+                None, Gio.DBusCallFlags.NONE, 1000, None)
+            return unwrap(res.unpack()[0])
+        except Exception as error:  # noqa: BLE001
+            log(f"PowerSaveMode get failed: {error}")
+            self._bus.invalidate()
+            return None
+
+    def _set_power_save_mode(self, mode):
+        conn = self._bus.get()
+        if conn is None:
+            log("no session bus; cannot set PowerSaveMode")
+            return False
+        try:
+            conn.call_sync(
+                MUTTER_CONFIG, MUTTER_PATH, PROPERTIES_IFACE, "Set",
+                GLib.Variant("(ssv)", [
+                    MUTTER_CONFIG, "PowerSaveMode", GLib.Variant("i", mode)]),
+                None, Gio.DBusCallFlags.NONE, 2000, None)
+            return True
+        except Exception as error:  # noqa: BLE001
+            log(f"PowerSaveMode {mode} failed: {error}")
+            self._bus.invalidate()
+            return False
+
+    def _is_session_locked(self):
+        conn = self._bus.get()
+        if conn is not None:
+            try:
+                res = conn.call_sync(
+                    SCREENSAVER, SCREENSAVER_PATH, SCREENSAVER_IFACE,
+                    "GetActive", None, None, Gio.DBusCallFlags.NONE, 800, None)
+                if res.unpack()[0]:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        # ScreenSaver.GetActive 要到锁屏淡入结束才变 true；再看 login1 的
+        # LockedHint（任意会话，因为守护进程是 root）
+        try:
+            res = self._bus.system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None, None, Gio.DBusCallFlags.NONE, 800, None)
+            for _sid, _uid, _name, _seat, obj_path in res.unpack()[0]:
+                try:
+                    hint = self._bus.system.call_sync(
+                        "org.freedesktop.login1", obj_path, PROPERTIES_IFACE,
+                        "Get", GLib.Variant("(ss)", [
+                            "org.freedesktop.login1.Session", "LockedHint"]),
+                        None, Gio.DBusCallFlags.NONE, 800, None)
+                    if unwrap(hint.unpack()[0]):
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _lock_via_loginctl(self):
+        try:
+            subprocess.run(["loginctl", "lock-sessions"], check=False, timeout=5)
+            log("loginctl lock-sessions requested")
+        except Exception as error:  # noqa: BLE001
+            log(f"loginctl lock failed: {error}")
+
+    def do_sleep(self):
+        """锁屏 + PowerSaveMode=1（tb-power-key 短按同款，含动画竞态处理）。"""
+        if self._sleeping:
+            return "ERR sleep already in progress"
+        self._sleeping = True
+        self._sleep_gen += 1
+        gen = self._sleep_gen
+        try:
+            if self._is_session_locked():
+                self._blank_panel(gen)
+                return "OK locked already"
+            conn = self._bus.get()
+            if conn is None:
+                self._lock_via_loginctl()
+                self._blank_panel(gen)
+                return "OK (loginctl)"
+            conn.call(
+                SCREENSAVER, SCREENSAVER_PATH, SCREENSAVER_IFACE, "Lock",
+                None, None, Gio.DBusCallFlags.NONE, 800, None,
+                self._on_lock_done, gen)
+            return "OK"
+        except Exception as error:  # noqa: BLE001
+            log(f"Lock call failed: {error}")
+            self._lock_via_loginctl()
+            self._blank_panel(gen)
+            return "OK (fallback)"
+        finally:
+            # 锁屏调用超时兜底：绝不让 _sleeping 卡死后续熄屏
+            GLib.timeout_add(SLEEP_MAX_MS, self._sleep_timeout, gen)
+
+    def _on_lock_done(self, connection, result, user_data=None):
+        gen = user_data
+        try:
+            connection.call_finish(result)
+            log("session locked")
+        except Exception as error:  # noqa: BLE001
+            log(f"ScreenSaver.Lock failed: {error}")
+            if not self._is_session_locked():
+                self._lock_via_loginctl()
+        self._blank_panel(gen)
+
+    def _blank_panel(self, gen):
+        if gen != self._sleep_gen or not self._sleeping:
+            return
+        self._sleeping = False
+        try:
+            self._bus.system.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Suspend",
+                GLib.Variant("(b)", [False]),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            log("double-tap sleep -> suspend requested")
+            return
+        except Exception as error:  # noqa: BLE001
+            log(f"suspend failed ({error}); falling back to PowerSaveMode=1")
+        if self._set_power_save_mode(1):
+            log("panel powered down (PowerSaveMode=1)")
+        else:
+            log("panel power-down unavailable")
+
+    def _sleep_timeout(self, gen):
+        if gen == self._sleep_gen and self._sleeping:
+            log("sleep flow timed out; forcing panel blank")
+            self._blank_panel(gen)
+        return GLib.SOURCE_REMOVE
+
+    # ----- 唤醒兜底 --------------------------------------------------------
+
+    def on_kernel_wakeup(self):
+        psm = self._get_power_save_mode()
+        log(f"kernel KEY_WAKEUP received (PowerSaveMode={psm})")
+        if psm is None or psm != 0:
+            self._waker.inject()
+            GLib.timeout_add(350, self._wake_recheck_force)
+
+    def _wake_recheck_force(self):
+        psm = self._get_power_save_mode()
+        if psm is not None and psm != 0:
+            log(f"screen still dark (PowerSaveMode={psm}) after KEY_WAKEUP; forcing PowerSaveMode=0")
+            self._set_power_save_mode(0)
+        return GLib.SOURCE_REMOVE
+
+    # ----- 控制套接字 ------------------------------------------------------
+
+    def start_socket(self):
+        try:
+            os.unlink(SOCK_PATH)
+        except FileNotFoundError:
+            pass
+        service = Gio.SocketService.new()
+        try:
+            service.add_address(
+                Gio.UnixSocketAddress.new(SOCK_PATH),
+                Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, None)
+        except Exception as error:  # noqa: BLE001
+            log(f"control socket bind failed: {error}")
+            return
+        self._service = service
+        service.connect("incoming", self._on_incoming)
+        service.start()
+        try:
+            os.chmod(SOCK_PATH, 0o666)
+        except OSError as error:
+            log(f"chmod socket failed: {error}")
+        log(f"control socket at {SOCK_PATH}")
+
+    def _on_incoming(self, service, connection, _source):
+        # 请求都是单条短命令；客户端 connect 和 write 之间有空隙，
+        # 非阻塞读 + 短重试泵，绝不阻塞主循环
+        sock = connection.get_socket()
+        sock.set_blocking(False)
+        fd = sock.get_fd()
+        state = {"tries": 0, "connection": connection, "buf": bytearray()}
+
+        def close():
+            try:
+                connection.close(None)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def pump():
+            try:
+                chunk = os.read(fd, 256)
+            except BlockingIOError:
+                chunk = None
+            except OSError as error:
+                log(f"control read failed: {error}")
+                close()
+                return GLib.SOURCE_REMOVE
+            if chunk:
+                state["buf"].extend(chunk)
+                if b"\n" in state["buf"] or len(state["buf"]) >= 256:
+                    try:
+                        request = bytes(state["buf"]).decode("ascii", "replace").strip()
+                        reply = self._handle_command(request)
+                        sock.set_blocking(True)
+                        try:
+                            os.write(fd, (reply + "\n").encode("ascii"))
+                        except BrokenPipeError:
+                            pass
+                    except Exception as error:  # noqa: BLE001
+                        log(f"control command failed: {error}")
+                    close()
+                    return GLib.SOURCE_REMOVE
+            elif chunk == b"":
+                # 客户端写完就 shutdown(SHUT_WR) 且未带换行符的情况
+                if state["buf"]:
+                    try:
+                        request = bytes(state["buf"]).decode("ascii", "replace").strip()
+                        reply = self._handle_command(request)
+                        sock.set_blocking(True)
+                        try:
+                            os.write(fd, (reply + "\n").encode("ascii"))
+                        except BrokenPipeError:
+                            pass
+                    except Exception as error:  # noqa: BLE001
+                        log(f"control command failed: {error}")
+                close()
+                return GLib.SOURCE_REMOVE
+            state["tries"] += 1
+            if state["tries"] > 20:  # ~1s 没发来命令：放弃
+                if state["buf"]:
+                    try:
+                        request = bytes(state["buf"]).decode("ascii", "replace").strip()
+                        reply = self._handle_command(request)
+                        sock.set_blocking(True)
+                        os.write(fd, (reply + "\n").encode("ascii"))
+                    except Exception as error:  # noqa: BLE001
+                        log(f"control command failed: {error}")
+                close()
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        if pump() == GLib.SOURCE_CONTINUE:
+            GLib.timeout_add(50, pump)
+        return True
+
+    def _handle_command(self, request):
+        cfg = self.load_config()
+        kernel = {
+            "gesture": os.path.exists(GESTURE_PROC),
+            "keepalive": os.path.exists(KEEPALIVE_PARAM),
+        }
+        if request == "GET":
+            state = dict(cfg)
+            state["kernel"] = kernel
+            return json.dumps(state)
+        if request == "SLEEP":
+            return self.do_sleep()
+        if request.startswith("SET wake"):
+            parts = request.split()
+            if len(parts) == 3 and parts[2] in ("0", "1"):
+                self.set_wake(parts[2] == "1")
+                return "OK"
+            return "ERR usage: SET wake 0|1"
+        return "ERR unknown command"
+
+
+def main():
+    daemon = Daemon()
+    daemon._waker.open()
+
+    # 开机即应用配置（面板模块可能还没加载，缺参数就定时重试）
+    cfg = daemon.load_config()
+    param_ok = daemon.apply_wake(cfg["wake"])
+    if cfg["wake"] and not param_ok:
+        daemon.schedule_param_retry(cfg)
+
+    watcher = TouchWakeWatcher(daemon.on_kernel_wakeup)
+    watcher.start()
+
+    daemon.start_socket()
+
+    log("running")
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

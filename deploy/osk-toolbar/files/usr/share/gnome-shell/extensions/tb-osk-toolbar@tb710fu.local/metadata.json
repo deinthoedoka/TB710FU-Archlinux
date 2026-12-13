@@ -1,0 +1,9 @@
+{
+  "name": "TB710FU OSK Toolbar",
+  "description": "在虚拟键盘上方加一行：全选 / 剪切 / 复制 / 粘贴 / 剪贴板历史 / 撤销 / 重做 / 返回",
+  "uuid": "tb-osk-toolbar@tb710fu.local",
+  "settings-schema": "org.gnome.shell.extensions.tb-osk-toolbar",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "version": 2
+}

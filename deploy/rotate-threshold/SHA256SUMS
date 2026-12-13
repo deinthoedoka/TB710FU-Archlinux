@@ -1,0 +1,4 @@
+29a02f4fccb8c2492c677ae2e763b5eb0936b4aae7481717132dbe29441f3475  files/usr/local/lib/tb-iio-sensor-proxy
+88a65c609c0171e17f7180c4dbd8b8e2ccd5168b38b1da6b0ecd44800fd9c3cd  files/etc/tb-rotate-threshold.conf
+2a55509d1ba12e97bdd04889c7c37ccb5fd20d0e0a852a418579bae083247761  files/etc/pacman.d/hooks/99-tb-iio-sensor-proxy.hook
+f7732fbd08438d591d3fa9cfac9189f5dbd8cca15b822a5fcda93edef1e2b5f7  patches/0001-tb710fu-rotate-threshold-and-debounce.patch

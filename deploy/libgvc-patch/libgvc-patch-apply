@@ -1,0 +1,96 @@
+#!/bin/bash
+# 给 /usr/lib/gnome-shell/libgvc.so 应用 / 撤销 null-deref 补丁。
+#
+#   tb-libgvc-patch-apply           应用补丁（幂等）
+#   tb-libgvc-patch-apply --quiet   静默（pacman hook 用）
+#   tb-libgvc-patch-apply --revert  还原为原版（从 .orig 备份）
+#   tb-libgvc-patch-apply --status  查看当前状态
+#
+# 备份位置：/usr/lib/gnome-shell/libgvc.so.orig-<sha256前12位>
+set -euo pipefail
+
+TARGET=/usr/lib/gnome-shell/libgvc.so
+PATCHER=/usr/local/lib/tb/mklibgvc.py
+BACKUP_DIR=/var/lib/tb/libgvc-patch
+QUIET=0
+MODE=apply
+
+for arg in "$@"; do
+    case "$arg" in
+        --quiet)  QUIET=1 ;;
+        --revert) MODE=revert ;;
+        --status) MODE=status ;;
+        -h|--help)
+            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "未知参数: $arg" >&2; exit 2 ;;
+    esac
+done
+
+log() { [ "$QUIET" -eq 1 ] || echo "$@"; }
+err() { echo "$@" >&2; }
+
+[ -f "$TARGET" ] || { err "找不到 $TARGET"; exit 1; }
+[ -f "$PATCHER" ] || { err "找不到 $PATCHER"; exit 1; }
+
+mkdir -p "$BACKUP_DIR"
+
+current_sha=$(sha256sum "$TARGET" | awk '{print $1}')
+
+case "$MODE" in
+status)
+    # 检测 caf8 处是否已是 bl 指令
+    word=$(python3 -c "
+import struct,sys
+d=open('$TARGET','rb').read()
+print('%08x' % struct.unpack('<I', d[0xcaf8:0xcafc])[0])
+")
+    if [ "$word" = "97fff1bc" ]; then
+        echo "状态: 已打补丁"
+    elif [ "$word" = "f9400021" ]; then
+        echo "状态: 原版（未打补丁）"
+    else
+        echo "状态: 未知（0xcaf8 处指令为 $word，可能是新版本 gnome-shell）"
+    fi
+    echo "sha256: $current_sha"
+    ;;
+revert)
+    backup=$(ls -1t "$BACKUP_DIR"/libgvc.so.orig-* 2>/dev/null | head -n 1 || true)
+    if [ -z "$backup" ]; then
+        err "没有找到备份，无法还原。可用 pacman -S gnome-shell 重装。"
+        exit 1
+    fi
+    cp -f "$backup" "$TARGET"
+    chmod 0755 "$TARGET"
+    chown root:root "$TARGET"
+    echo "已还原: $backup -> $TARGET"
+    echo "注意：需要重启 gnome-shell / 重新登录才生效。"
+    ;;
+apply)
+    tmp=$(mktemp /tmp/libgvc.XXXXXX.so)
+    trap 'rm -f "$tmp"' EXIT
+
+    if ! python3 "$PATCHER" "$TARGET" "$tmp"; then
+        err "补丁失败（可能是 gnome-shell 版本变化，需重新分析）"
+        exit 1
+    fi
+
+    if cmp -s "$tmp" "$TARGET"; then
+        log "已是补丁版，无需操作"
+        exit 0
+    fi
+
+    # 首次打补丁时保存原版备份
+    if ! ls -1 "$BACKUP_DIR"/libgvc.so.orig-* >/dev/null 2>&1; then
+        cp -a "$TARGET" "$BACKUP_DIR/libgvc.so.orig-${current_sha:0:12}"
+        log "已备份原版: $BACKUP_DIR/libgvc.so.orig-${current_sha:0:12}"
+    fi
+
+    cp -f "$tmp" "$TARGET"
+    chmod 0755 "$TARGET"
+    chown root:root "$TARGET"
+    log "补丁已应用: $TARGET"
+    log "  新 sha256: $(sha256sum "$TARGET" | awk '{print $1}')"
+    log "  需要重新登录 / 重启 gnome-shell 才生效。"
+    ;;
+esac

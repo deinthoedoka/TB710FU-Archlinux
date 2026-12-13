@@ -1,0 +1,12 @@
+[Unit]
+Description=TB710FU: DRM atomic debug window (temporary, for the EINVAL hunt)
+Documentation=file:/usr/share/doc/tb710fu-display-heal/README.md
+After=tb-native-display.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-drm-debug 90
+
+[Install]
+WantedBy=display-manager.service

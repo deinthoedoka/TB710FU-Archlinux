@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tb-osk-toolbar"
+          path="/org/gnome/shell/extensions/tb-osk-toolbar/">
+    <key name="keyboard-scale" type="d">
+      <default>1.0</default>
+      <range min="0.6" max="1.6"/>
+      <summary>Height scale for the on-screen keyboard</summary>
+      <description>
+        1.0 = the shell's stock height (screen/3 landscape, /4 portrait) plus
+        the toolbar row, so the keys keep their normal size.  Larger values
+        make the whole keyboard taller; the toolbar row is always included.
+        The value is applied live (no session restart needed).
+      </description>
+    </key>
+  </schema>
+</schemalist>

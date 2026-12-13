@@ -1,0 +1,24 @@
+--- a/sysdeps/linux/glibtop_private.c
++++ b/sysdeps/linux/glibtop_private.c
+@@ -199,11 +199,17 @@
+ gboolean
+ check_cpu_line(glibtop *server, const char *line, unsigned i)
+ {
+-	char start[10];
++	/* Linux lists the per-cpu lines of /proc/stat in numerical order,
++	 * but the numbering can be sparse: CPUs that are offline at boot
++	 * (fused, or failed to boot) simply do not have a line, so the Nth
++	 * line is not necessarily "cpuN".  Requiring the literal prefix
++	 * "cpu<i>" makes parsing stop at the first hole: open.c then counts
++	 * a single CPU and cpu.c/proctime.c fill only xcpu[0], leaving every
++	 * other slot at zero forever.  Accept any "cpu<digits>" line and let
++	 * the callers track slots sequentially over the lines that exist. */
++	(void) i;
+ 
+-	g_snprintf(start, sizeof start, "cpu%u", i);
+-
+-	return g_str_has_prefix(line, start);
++	return g_str_has_prefix(line, "cpu") && g_ascii_isdigit((unsigned char) line[3]);
+ }
+ 
+ 

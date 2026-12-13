@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch alarm monitors.xml and sync to GDM on change
+
+[Path]
+PathChanged=/home/alarm/.config/monitors.xml
+Unit=tb-sync-monitors.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore last Bluetooth power state (systemd-rfkill is masked)
+# bluetoothd must be up so the adapter can be powered back on; the script
+# itself retries while the QCA firmware loads.
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb-bt-state-restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

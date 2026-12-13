@@ -1,0 +1,670 @@
+diff -ruN /tmp/tb-iio-3.9/orig/src/drv-ssc-accel.c /tmp/tb-iio-3.9/patched/src/drv-ssc-accel.c
+--- /tmp/tb-iio-3.9/orig/src/drv-ssc-accel.c	2026-11-24 12:56:43.023438155 +0800
++++ /tmp/tb-iio-3.9/patched/src/drv-ssc-accel.c	2026-11-24 12:56:43.025216775 +0800
+@@ -10,6 +10,7 @@
+ #include "accel-mount-matrix.h"
+ 
+ #include <fcntl.h>
++#include <math.h>
+ #include <unistd.h>
+ #include <string.h>
+ #include <errno.h>
+@@ -19,6 +20,9 @@
+ #include <libssc-sensor.h>
+ #include <libssc-sensor-accelerometer.h>
+ 
++/* Preserve millimetre/s^2 precision when packing float m/s^2 into int AccelReadings */
++#define SSC_ACCEL_SCALE_FACTOR 1000.0f
++
+ typedef struct DrvData {
+ 	SSCSensorAccelerometer *sensor;
+ 	gulong measurement_id;
+@@ -63,9 +67,9 @@
+ 	if (!apply_mount_matrix (drv_data->mount_matrix, &tmp))
+ 		g_warning ("Could not apply mount matrix");
+ 
+-	readings.accel_x = tmp.x;
+-	readings.accel_y = tmp.y;
+-	readings.accel_z = tmp.z;
++	readings.accel_x = (int) lroundf (tmp.x * SSC_ACCEL_SCALE_FACTOR);
++	readings.accel_y = (int) lroundf (tmp.y * SSC_ACCEL_SCALE_FACTOR);
++	readings.accel_z = (int) lroundf (tmp.z * SSC_ACCEL_SCALE_FACTOR);
+ 	copy_accel_scale (&readings.scale, drv_data->scale);
+ 
+ 	sensor_device->callback_func (sensor_device, (gpointer) &readings, sensor_device->user_data);
+@@ -93,7 +97,7 @@
+ 	/* Setup accel attributes */
+ 	drv_data->mount_matrix = setup_mount_matrix (device);
+ 	drv_data->location = setup_accel_location (device);
+-	set_accel_scale (&drv_data->scale, 1.0);
++	set_accel_scale (&drv_data->scale, 1.0 / SSC_ACCEL_SCALE_FACTOR);
+ 
+ 	return sensor_device;
+ }
+diff -ruN /tmp/tb-iio-3.9/orig/src/iio-sensor-proxy.c /tmp/tb-iio-3.9/patched/src/iio-sensor-proxy.c
+--- /tmp/tb-iio-3.9/orig/src/iio-sensor-proxy.c	2026-11-24 12:56:43.023526255 +0800
++++ /tmp/tb-iio-3.9/patched/src/iio-sensor-proxy.c	2026-11-24 12:56:43.025229555 +0800
+@@ -10,6 +10,7 @@
+ #include "config.h"
+ 
+ #include <locale.h>
++#include <math.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+@@ -53,8 +54,16 @@
+ 	gboolean           sensor_startup_dbus_event_delayed[NUM_SENSOR_TYPES];
+ 
+ 	/* Accelerometer */
+-	OrientationUp previous_orientation;
+-	Tilt          previous_tilt;
++	OrientationUp     previous_orientation;
++	Tilt              previous_tilt;
++	OrientationConfig orient_cfg;
++	gboolean          accel_filt_valid;
++	double            accel_filt_x;
++	double            accel_filt_y;
++	double            accel_filt_z;
++	gint64            accel_last_us;
++	OrientationUp     pending_orientation;
++	gint64            pending_since_us;
+ 
+ 	/* Light */
+ 	gdouble previous_level;
+@@ -240,8 +249,6 @@
+ 	GVariantBuilder props_builder;
+ 	GVariant *props_changed = NULL;
+ 
+-	g_return_if_fail (destination_bus_name != NULL);
+-
+ 	g_variant_builder_init (&props_builder, G_VARIANT_TYPE ("a{sv}"));
+ 
+ 	if (mask & PROP_HAS_ACCELEROMETER) {
+@@ -371,6 +378,17 @@
+ 	while (g_hash_table_iter_next (&iter, &key, &value))
+ 		send_dbus_event_for_client (data, (const char *) key, GPOINTER_TO_UINT (value));
+ 	g_hash_table_destroy (ht);
++
++	/* Broadcast sensor availability changes (Has*) so unclaimed observers
++	 * such as mutter notice sensors appearing after startup or restart. */
++	{
++		PropertiesMask avail_mask = mask & (PROP_HAS_ACCELEROMETER |
++						    PROP_HAS_AMBIENT_LIGHT |
++						    PROP_HAS_PROXIMITY |
++						    PROP_HAS_COMPASS);
++		if (avail_mask != 0)
++			send_dbus_event_for_client (data, NULL, avail_mask);
++	}
+ }
+ 
+ static void
+@@ -427,6 +445,11 @@
+ 	    g_hash_table_size (ht) == 0) {
+ 		SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 		driver_set_polling (sensor_device, FALSE);
++		if (driver_type == DRIVER_TYPE_ACCEL) {
++			data->accel_filt_valid = FALSE;
++			data->pending_orientation = ORIENTATION_UNDEFINED;
++			data->pending_since_us = 0;
++		}
+ 	}
+ }
+ 
+@@ -449,7 +472,8 @@
+ 		guint watch_id;
+ 
+ 		ht = data->clients[i];
+-		g_assert (ht);
++		if (ht == NULL)
++			continue;
+ 
+ 		watch_id = GPOINTER_TO_UINT (g_hash_table_lookup (ht, sender));
+ 		if (watch_id > 0)
+@@ -853,25 +877,68 @@
+ 	AccelReadings *readings = (AccelReadings *) readings_data;
+ 	OrientationUp orientation;
+ 	Tilt tilt;
++	gint64 now_us;
++	double raw_x, raw_y, raw_z;
++	AccelScale filt_scale;
+ 
+ 	//FIXME handle errors
+ 	g_debug ("Accel sent by driver (quirk applied): %d, %d, %d (scale: %lf,%lf,%lf)",
+ 		 readings->accel_x, readings->accel_y, readings->accel_z,
+ 		 readings->scale.x, readings->scale.y, readings->scale.z);
+ 
+-	orientation = orientation_calc (data->previous_orientation,
+-					readings->accel_x, readings->accel_y, readings->accel_z,
+-					readings->scale);
+-
+-	if (data->previous_orientation != orientation) {
+-		OrientationUp tmp;
++	now_us = g_get_monotonic_time ();
++	raw_x = (double) readings->accel_x * readings->scale.x;
++	raw_y = (double) readings->accel_y * readings->scale.y;
++	raw_z = (double) readings->accel_z * readings->scale.z;
++
++	if (!data->accel_filt_valid || (now_us - data->accel_last_us) > 500000) {
++		data->accel_filt_x = raw_x;
++		data->accel_filt_y = raw_y;
++		data->accel_filt_z = raw_z;
++		data->accel_filt_valid = TRUE;
++	} else {
++		double a = data->orient_cfg.ema_alpha;
++		data->accel_filt_x = a * raw_x + (1.0 - a) * data->accel_filt_x;
++		data->accel_filt_y = a * raw_y + (1.0 - a) * data->accel_filt_y;
++		data->accel_filt_z = a * raw_z + (1.0 - a) * data->accel_filt_z;
++	}
++	data->accel_last_us = now_us;
+ 
+-		tmp = data->previous_orientation;
+-		data->previous_orientation = orientation;
+-		send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
+-		g_debug ("Emitted orientation changed: from %s to %s",
+-			 orientation_to_string (tmp),
+-			 orientation_to_string (data->previous_orientation));
++	set_accel_scale (&filt_scale, 0.001);
++	orientation = orientation_calc (data->previous_orientation,
++					(int) lround (data->accel_filt_x * 1000.0),
++					(int) lround (data->accel_filt_y * 1000.0),
++					(int) lround (data->accel_filt_z * 1000.0),
++					filt_scale);
++
++	if (data->previous_orientation == ORIENTATION_UNDEFINED) {
++		if (orientation != ORIENTATION_UNDEFINED) {
++			OrientationUp tmp = data->previous_orientation;
++			data->previous_orientation = orientation;
++			data->pending_orientation = ORIENTATION_UNDEFINED;
++			data->pending_since_us = 0;
++			send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
++			g_debug ("Emitted orientation changed: from %s to %s",
++				 orientation_to_string (tmp),
++				 orientation_to_string (data->previous_orientation));
++		}
++	} else if (orientation == data->previous_orientation) {
++		data->pending_orientation = ORIENTATION_UNDEFINED;
++		data->pending_since_us = 0;
++	} else {
++		if (data->pending_orientation != orientation) {
++			data->pending_orientation = orientation;
++			data->pending_since_us = now_us;
++		} else if ((now_us - data->pending_since_us) >= data->orient_cfg.settle_ms * 1000) {
++			OrientationUp tmp = data->previous_orientation;
++			data->previous_orientation = orientation;
++			data->pending_orientation = ORIENTATION_UNDEFINED;
++			data->pending_since_us = 0;
++			send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
++			g_debug ("Emitted orientation changed: from %s to %s",
++				 orientation_to_string (tmp),
++				 orientation_to_string (data->previous_orientation));
++		}
+ 	}
+ 
+ 	tilt = tilt_calc (data->previous_tilt,
+@@ -1122,6 +1189,30 @@
+ 	}
+ }
+ 
++static void
++apply_orientation_config (SensorData *data, const char *reason)
++{
++	gboolean loaded = orientation_config_load (&data->orient_cfg, TB_ROTATE_CONFIG_PATH);
++	orientation_set_config (&data->orient_cfg);
++	data->pending_orientation = ORIENTATION_UNDEFINED;
++	data->pending_since_us = 0;
++	g_message ("Orientation config (%s, %s): switch_angle_deg=%.1f flat_lock_deg=%.1f settle_ms=%" G_GINT64_FORMAT " ema_alpha=%.2f",
++		   reason,
++		   loaded ? TB_ROTATE_CONFIG_PATH : "defaults",
++		   data->orient_cfg.switch_angle_deg,
++		   data->orient_cfg.flat_lock_deg,
++		   data->orient_cfg.settle_ms,
++		   data->orient_cfg.ema_alpha);
++}
++
++static gboolean
++reload_signal_handler (gpointer user_data)
++{
++	SensorData *data = user_data;
++	apply_orientation_config (data, "SIGHUP");
++	return G_SOURCE_CONTINUE;
++}
++
+ gboolean
+ termination_signal_handler (gpointer user_data)
+ {
+@@ -1169,6 +1260,7 @@
+ 	data->previous_orientation = ORIENTATION_UNDEFINED;
+ 	data->previous_tilt = TILT_UNDEFINED;
+ 	data->uses_lux = TRUE;
++	apply_orientation_config (data, "startup");
+ 
+ 	/* Set up D-Bus */
+ 	setup_dbus (data, replace);
+@@ -1178,6 +1270,7 @@
+ 
+ 	g_unix_signal_add (SIGINT, (GSourceFunc) termination_signal_handler, data);
+ 	g_unix_signal_add (SIGTERM, (GSourceFunc) termination_signal_handler, data);
++	g_unix_signal_add (SIGHUP, (GSourceFunc) reload_signal_handler, data);
+ 
+ 	g_main_loop_run (data->loop);
+ 	ret = data->ret;
+diff -ruN /tmp/tb-iio-3.9/orig/src/orientation.c /tmp/tb-iio-3.9/patched/src/orientation.c
+--- /tmp/tb-iio-3.9/orig/src/orientation.c	2026-11-24 12:56:43.023598805 +0800
++++ /tmp/tb-iio-3.9/patched/src/orientation.c	2026-11-24 12:56:43.025249685 +0800
+@@ -16,7 +16,9 @@
+ 
+ #include <stdint.h>
+ #include <math.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <glib.h>
+ 
+ #include "orientation.h"
+@@ -79,15 +81,139 @@
+         }
+         return TILT_UNDEFINED;
+ }
+-#define RADIANS_TO_DEGREES 180.0/M_PI
++#define RADIANS_TO_DEGREES (180.0 / M_PI)
+ #define SAME_AXIS_LIMIT 5
+ 
+-#define THRESHOLD_LANDSCAPE  35
+-#define THRESHOLD_PORTRAIT  35
++#define DEFAULT_SWITCH_ANGLE_DEG 68.0
++#define DEFAULT_FLAT_LOCK_DEG    65.0
++#define DEFAULT_SETTLE_MS        250
++#define DEFAULT_EMA_ALPHA        0.35
++
++#define MIN_GRAVITY_MAG          5.5
++#define MAX_GRAVITY_MAG          14.5
++
+ #define THRESHOLD_FACE_DOWN  70
+ #define THRESHOLD_TILT  20
+ #define TILT_MAX  90
+ 
++static OrientationConfig active_config = {
++        .switch_angle_deg = DEFAULT_SWITCH_ANGLE_DEG,
++        .flat_lock_deg    = DEFAULT_FLAT_LOCK_DEG,
++        .settle_ms        = DEFAULT_SETTLE_MS,
++        .ema_alpha        = DEFAULT_EMA_ALPHA,
++};
++
++void
++orientation_config_defaults (OrientationConfig *cfg)
++{
++        if (cfg == NULL)
++                return;
++        cfg->switch_angle_deg = DEFAULT_SWITCH_ANGLE_DEG;
++        cfg->flat_lock_deg    = DEFAULT_FLAT_LOCK_DEG;
++        cfg->settle_ms        = DEFAULT_SETTLE_MS;
++        cfg->ema_alpha        = DEFAULT_EMA_ALPHA;
++}
++
++static double
++clamp_double (double v, double lo, double hi)
++{
++        if (v < lo)
++                return lo;
++        if (v > hi)
++                return hi;
++        return v;
++}
++
++gboolean
++orientation_config_load (OrientationConfig *cfg,
++                         const char        *path)
++{
++        g_autofree char *contents = NULL;
++        g_auto(GStrv) lines = NULL;
++        guint i;
++
++        orientation_config_defaults (cfg);
++
++        if (path == NULL)
++                path = TB_ROTATE_CONFIG_PATH;
++
++        if (!g_file_get_contents (path, &contents, NULL, NULL))
++                return FALSE;
++
++        lines = g_strsplit (contents, "\n", -1);
++        for (i = 0; lines[i] != NULL; i++) {
++                char *line = g_strstrip (lines[i]);
++                char *eq;
++                char *key;
++                char *val;
++                char *endp = NULL;
++
++                if (line[0] == '\0' || line[0] == '#')
++                        continue;
++
++                eq = strchr (line, '=');
++                if (eq == NULL)
++                        continue;
++
++                *eq = '\0';
++                key = g_strstrip (line);
++                val = g_strstrip (eq + 1);
++
++                if (g_strcmp0 (key, "switch_angle_deg") == 0) {
++                        double v = g_ascii_strtod (val, &endp);
++                        if (endp != val)
++                                cfg->switch_angle_deg = clamp_double (v, 46.0, 85.0);
++                } else if (g_strcmp0 (key, "flat_lock_deg") == 0) {
++                        double v = g_ascii_strtod (val, &endp);
++                        if (endp != val)
++                                cfg->flat_lock_deg = clamp_double (v, 30.0, 85.0);
++                } else if (g_strcmp0 (key, "settle_ms") == 0) {
++                        gint64 v = g_ascii_strtoll (val, &endp, 10);
++                        if (endp != val) {
++                                if (v < 0)
++                                        v = 0;
++                                if (v > 2000)
++                                        v = 2000;
++                                cfg->settle_ms = v;
++                        }
++                } else if (g_strcmp0 (key, "ema_alpha") == 0) {
++                        double v = g_ascii_strtod (val, &endp);
++                        if (endp != val)
++                                cfg->ema_alpha = clamp_double (v, 0.05, 1.0);
++                }
++        }
++
++        return TRUE;
++}
++
++void
++orientation_set_config (const OrientationConfig *cfg)
++{
++        if (cfg == NULL) {
++                orientation_config_defaults (&active_config);
++                return;
++        }
++        active_config.switch_angle_deg = clamp_double (cfg->switch_angle_deg, 46.0, 85.0);
++        active_config.flat_lock_deg    = clamp_double (cfg->flat_lock_deg, 30.0, 85.0);
++        active_config.settle_ms        = cfg->settle_ms < 0 ? 0 : (cfg->settle_ms > 2000 ? 2000 : cfg->settle_ms);
++        active_config.ema_alpha        = clamp_double (cfg->ema_alpha, 0.05, 1.0);
++}
++
++void
++orientation_get_config (OrientationConfig *cfg)
++{
++        if (cfg == NULL)
++                return;
++        *cfg = active_config;
++}
++
++static double
++angular_diff_deg (double a, double b)
++{
++        double d = fmod (a - b + 540.0, 360.0) - 180.0;
++        return fabs (d);
++}
++
+ /* First apply scale to get m/s², then
+  * convert to 1G ~= 256 as the code expects */
+ #define SCALE(a) ((int) ((double) in_##a * scale.a * 256.0 / 9.81))
+@@ -129,47 +255,75 @@
+                   int in_x, int in_y, int in_z,
+                   AccelScale scale)
+ {
+-        OrientationUp ret = prev;
+-        int x, y, z;
+-        int portrait_rotation;
+-        int landscape_rotation;
+-
+-        /* this code expects 1G ~= 256 */
+-        x = SCALE(x);
+-        y = SCALE(y);
+-        z = SCALE(z);
++        static const struct {
++                OrientationUp orient;
++                double center_deg;
++        } targets[4] = {
++                { ORIENTATION_NORMAL,    0.0   },
++                { ORIENTATION_LEFT_UP,   90.0  },
++                { ORIENTATION_BOTTOM_UP, 180.0 },
++                { ORIENTATION_RIGHT_UP,  -90.0 },
++        };
++        double ax = (double) in_x * scale.x;
++        double ay = (double) in_y * scale.y;
++        double az = (double) in_z * scale.z;
++        double xy_mag = hypot (ax, ay);
++        double mag = hypot (xy_mag, az);
++        double flat_angle;
++        double deg;
++        double best_dist = 360.0;
++        OrientationUp nearest = prev;
++        double tolerance_deg;
++        guint i;
+ 
+-        portrait_rotation  = round(atan2(x, sqrt(y * y + z * z)) * RADIANS_TO_DEGREES);
+-        landscape_rotation = round(atan2(y, sqrt(x * x + z * z)) * RADIANS_TO_DEGREES);
++        if (mag < 1e-3)
++                return prev;
+ 
+-        /* Don't change orientation if we are on the common border of two thresholds */
+-        if (abs(portrait_rotation) > THRESHOLD_PORTRAIT && abs(landscape_rotation) > THRESHOLD_LANDSCAPE)
++        /* Ignore transient shaking / linear acceleration when already initialized */
++        if (prev != ORIENTATION_UNDEFINED &&
++            (mag < MIN_GRAVITY_MAG || mag > MAX_GRAVITY_MAG))
+                 return prev;
+ 
+-        /* Portrait check */
+-        if (abs(portrait_rotation) > THRESHOLD_PORTRAIT) {
+-                ret = (portrait_rotation > 0) ? ORIENTATION_LEFT_UP : ORIENTATION_RIGHT_UP;
+-
+-                /* Some threshold to switching between portrait modes */
+-                if (prev == ORIENTATION_LEFT_UP || prev == ORIENTATION_RIGHT_UP) {
+-                        if (abs(portrait_rotation) < SAME_AXIS_LIMIT) {
+-                                ret = prev;
+-                        }
+-                }
++        /* Lock orientation when device is nearly flat on a table.
++         *
++         * This must also apply to the very first sample (prev == UNDEFINED),
++         * otherwise the boot pose decides the UI orientation forever: a tablet
++         * that boots lying flat only has a few m/s² of in-plane gravity, and a
++         * couple of degrees of table tilt is enough to land the atan2() in the
++         * 180 deg bucket. flat_lock then freezes that guess until the user
++         * picks the device up, which reads as "the screen is upside down after
++         * every boot". Staying UNDEFINED here is harmless: mutter maps it to
++         * MTK_MONITOR_TRANSFORM_NORMAL, i.e. the native landscape pose. */
++        flat_angle = atan2 (fabs (az), xy_mag) * RADIANS_TO_DEGREES;
++        if (flat_angle > active_config.flat_lock_deg)
++                return prev;
++        if (prev == ORIENTATION_UNDEFINED && xy_mag < 0.5)
++                return prev;
+ 
+-        } else {
+-                /* Landscape check */
+-                if (abs(landscape_rotation) > THRESHOLD_LANDSCAPE) {
+-                        ret = (landscape_rotation > 0) ? ORIENTATION_BOTTOM_UP : ORIENTATION_NORMAL;
+-
+-                        /* Some threshold to switching between landscape modes */
+-                        if (prev == ORIENTATION_BOTTOM_UP || prev == ORIENTATION_NORMAL) {
+-                                if (abs(landscape_rotation) < SAME_AXIS_LIMIT) {
+-                                        ret = prev;
+-                                }
+-                        }
++        /* Pure in-plane gravity angle relative to NORMAL (ax=0, ay=-g).
++         * Decoupled from Z tilt so reclining the tablet does not lower the
++         * effective rotation angle threshold. */
++        deg = atan2 (ax, -ay) * RADIANS_TO_DEGREES;
++
++        for (i = 0; i < G_N_ELEMENTS (targets); i++) {
++                double d = angular_diff_deg (deg, targets[i].center_deg);
++                if (d < best_dist) {
++                        best_dist = d;
++                        nearest = targets[i].orient;
+                 }
+         }
+ 
+-        return ret;
++        if (prev == ORIENTATION_UNDEFINED)
++                return nearest;
++
++        if (nearest == prev)
++                return prev;
++
++        /* Switch only once gravity is within (90 - switch_angle_deg) of the
++         * target axis, creating a wide symmetric hysteresis deadband. */
++        tolerance_deg = 90.0 - active_config.switch_angle_deg;
++        if (best_dist <= tolerance_deg)
++                return nearest;
++
++        return prev;
+ }
+diff -ruN /tmp/tb-iio-3.9/orig/src/orientation.h /tmp/tb-iio-3.9/patched/src/orientation.h
+--- /tmp/tb-iio-3.9/orig/src/orientation.h	2026-11-24 12:56:43.023610635 +0800
++++ /tmp/tb-iio-3.9/patched/src/orientation.h	2026-11-24 12:56:43.025263735 +0800
+@@ -14,8 +14,24 @@
+  *
+  */
+ 
++#include <glib.h>
+ #include "accel-scale.h"
+ 
++#define TB_ROTATE_CONFIG_PATH "/etc/tb-rotate-threshold.conf"
++
++typedef struct {
++        double switch_angle_deg;
++        double flat_lock_deg;
++        gint64 settle_ms;
++        double ema_alpha;
++} OrientationConfig;
++
++void           orientation_config_defaults (OrientationConfig       *cfg);
++gboolean       orientation_config_load     (OrientationConfig       *cfg,
++                                            const char              *path);
++void           orientation_set_config      (const OrientationConfig *cfg);
++void           orientation_get_config      (OrientationConfig       *cfg);
++
+ typedef enum {
+         ORIENTATION_UNDEFINED,
+         ORIENTATION_NORMAL,
+diff -ruN /tmp/tb-iio-3.9/orig/src/test-orientation.c /tmp/tb-iio-3.9/patched/src/test-orientation.c
+--- /tmp/tb-iio-3.9/orig/src/test-orientation.c	2026-11-24 12:56:43.023652255 +0800
++++ /tmp/tb-iio-3.9/patched/src/test-orientation.c	2026-11-24 12:56:43.025276815 +0800
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <glib.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <locale.h>
+ #include "orientation.h"
+@@ -206,6 +207,103 @@
+ 	return TRUE;
+ }
+ 
++static void
++test_orientation_hysteresis (void)
++{
++	OrientationConfig cfg;
++	AccelScale scale;
++	OrientationUp o;
++	const double g = 9.81;
++
++	orientation_config_defaults (&cfg);
++	orientation_set_config (&cfg);
++	set_accel_scale (&scale, 0.001);
++
++	/* Helper macro: angle deg from NORMAL (0) toward LEFT_UP (90), with tilt_deg off vertical */
++#define CALC_POSE(prev_o, rot_deg, tilt_deg, mult) \
++	orientation_calc ((prev_o), \
++			  (int) lround ((mult) * g * cos ((tilt_deg) * M_PI / 180.0) * sin ((rot_deg) * M_PI / 180.0) * 1000.0), \
++			  (int) lround (-(mult) * g * cos ((tilt_deg) * M_PI / 180.0) * cos ((rot_deg) * M_PI / 180.0) * 1000.0), \
++			  (int) lround ((mult) * g * sin ((tilt_deg) * M_PI / 180.0) * 1000.0), \
++			  scale)
++
++	/* Vertical hold: must NOT switch at 45, 55, 65 deg; switches at 69 deg */
++	o = CALC_POSE (ORIENTATION_UNDEFINED, 0.0, 0.0, 1.0);
++	g_assert_cmpint (o, ==, ORIENTATION_NORMAL);
++	g_assert_cmpint (CALC_POSE (o, 45.0, 0.0, 1.0), ==, ORIENTATION_NORMAL);
++	g_assert_cmpint (CALC_POSE (o, 55.0, 0.0, 1.0), ==, ORIENTATION_NORMAL);
++	g_assert_cmpint (CALC_POSE (o, 65.0, 0.0, 1.0), ==, ORIENTATION_NORMAL);
++	o = CALC_POSE (o, 69.0, 0.0, 1.0);
++	g_assert_cmpint (o, ==, ORIENTATION_LEFT_UP);
++
++	/* Hysteresis back toward NORMAL: stays LEFT_UP at 50 deg and 30 deg, returns at 20 deg */
++	g_assert_cmpint (CALC_POSE (o, 50.0, 0.0, 1.0), ==, ORIENTATION_LEFT_UP);
++	g_assert_cmpint (CALC_POSE (o, 30.0, 0.0, 1.0), ==, ORIENTATION_LEFT_UP);
++	o = CALC_POSE (o, 20.0, 0.0, 1.0);
++	g_assert_cmpint (o, ==, ORIENTATION_NORMAL);
++
++	/* Reclined 35 deg (stand/handheld): Z must NOT lower the 68 deg threshold */
++	g_assert_cmpint (CALC_POSE (o, 50.0, 35.0, 1.0), ==, ORIENTATION_NORMAL);
++	g_assert_cmpint (CALC_POSE (o, 65.0, 35.0, 1.0), ==, ORIENTATION_NORMAL);
++	o = CALC_POSE (o, 70.0, 35.0, 1.0);
++	g_assert_cmpint (o, ==, ORIENTATION_LEFT_UP);
++
++	/* Flat lock (> 65 deg off vertical): must keep current orientation even at 0 deg */
++	g_assert_cmpint (CALC_POSE (o, 0.0, 72.0, 1.0), ==, ORIENTATION_LEFT_UP);
++
++	/* Strong shake (1.6g): must ignore transient spike */
++	g_assert_cmpint (CALC_POSE (o, 0.0, 0.0, 1.6), ==, ORIENTATION_LEFT_UP);
++
++#undef CALC_POSE
++}
++
++static void
++test_orientation_boot_flat (void)
++{
++	OrientationConfig cfg;
++	AccelScale scale;
++	OrientationUp o;
++
++	orientation_config_defaults (&cfg);
++	orientation_set_config (&cfg);
++	set_accel_scale (&scale, 0.001);
++
++	/* Tablet booting while lying flat on a table. The in-plane gravity vector
++	 * is tiny (a few tenths of m/s²) so its direction is dominated by whatever
++	 * way the table happens to tilt. None of these may lock an orientation,
++	 * otherwise the boot pose becomes the UI orientation until the device is
++	 * picked up. Values mirror the real mount-matrix'ed readings seen on a
++	 * tb710fu sitting on a desk (ax=0.10, ay=0.47, az=9.64). */
++	o = orientation_calc (ORIENTATION_UNDEFINED, 100, 473, 9644, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_UNDEFINED);
++	/* 4 deg of table tilt, front edge down: atan2() lands near 180 deg */
++	o = orientation_calc (ORIENTATION_UNDEFINED, 100, 680, 9600, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_UNDEFINED);
++	/* same tilt the other way, and left/right */
++	o = orientation_calc (ORIENTATION_UNDEFINED, 100, -680, 9600, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_UNDEFINED);
++	o = orientation_calc (ORIENTATION_UNDEFINED, 680, 100, 9600, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_UNDEFINED);
++	/* perfectly level */
++	o = orientation_calc (ORIENTATION_UNDEFINED, 50, 50, 9800, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_UNDEFINED);
++
++	/* Held up in the native landscape pose (front camera up) it must still
++	 * lock immediately, so auto-rotate works right after boot. */
++	o = orientation_calc (ORIENTATION_UNDEFINED, 0, -9800, 500, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_NORMAL);
++	o = orientation_calc (ORIENTATION_UNDEFINED, 9800, 0, 500, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_LEFT_UP);
++	o = orientation_calc (ORIENTATION_UNDEFINED, -9800, 0, 500, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_RIGHT_UP);
++	o = orientation_calc (ORIENTATION_UNDEFINED, 0, 9800, 500, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_BOTTOM_UP);
++
++	/* Once locked, flat_lock still freezes the current orientation. */
++	o = orientation_calc (ORIENTATION_NORMAL, 100, 680, 9600, scale);
++	g_assert_cmpint (o, ==, ORIENTATION_NORMAL);
++}
++
+ int main (int argc, char **argv)
+ {
+ 	setlocale(LC_ALL, "");
+@@ -230,6 +328,8 @@
+ 	g_test_add_func ("/iio-sensor-proxy/orientation", test_orientation);
+ 	g_test_add_func ("/iio-sensor-proxy/quirking", test_mount_matrix_orientation);
+ 	g_test_add_func ("/iio-sensor-proxy/threshold", test_orientation_threshold);
++	g_test_add_func ("/iio-sensor-proxy/hysteresis", test_orientation_hysteresis);
++	g_test_add_func ("/iio-sensor-proxy/boot-flat", test_orientation_boot_flat);
+ 
+ 	return g_test_run ();
+ }
+二进制文件 /tmp/tb-iio-3.9/orig/tests/__pycache__/integration-test.cpython-314.pyc 和 /tmp/tb-iio-3.9/patched/tests/__pycache__/integration-test.cpython-314.pyc 不同

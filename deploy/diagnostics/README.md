@@ -12,3 +12,7 @@ panel never leaves DPMS off.
   (no secrets) — useful when filling in a support request.
 - `dump_device_configs.sh`: prints the config files this port installs, so you can compare
   a working device against a broken one.
+- `xwins.py`: list or screenshot Xwayland windows from SSH (the compositor locks out the
+  normal screenshot APIs, and `ffmpeg -f x11grab` only grabs the empty root window).
+  `DISPLAY=:0 XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.* python3 xwins.py list`,
+  then `... shot 0x<id> /tmp/w.ppm` (PPM because the system python has no Pillow).

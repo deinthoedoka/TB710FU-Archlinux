@@ -1,0 +1,16 @@
+[Unit]
+Description=TB710FU internal mic route (wcd939x ADC -> TX macro -> ADSP)
+Documentation=file:///usr/local/bin/tb-mic-route
+# must run before PipeWire/WirePlumber probe the card
+After=sound.target
+Before=pipewire.service wireplumber.service pipewire-pulse.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/tb-mic-route 0
+# re-apply if wireplumber recreates/opens streams later (idempotent amixer csets)
+ExecReload=/usr/local/bin/tb-mic-route 0
+
+[Install]
+WantedBy=default.target

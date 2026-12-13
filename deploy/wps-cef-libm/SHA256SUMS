@@ -1,0 +1,2 @@
+5ff25cadeee96f0cc8fd96403ac8cfa260e7bb3c5e7a8c7cc78b7db64b8abc64  files/usr/local/bin/tb-wps-cef-fix
+1518d4bd2e6e5b713ed88e795b77ba48650bf90e7cfa01e685a7140792956a72  files/etc/pacman.d/hooks/wps-cef-libm.hook

@@ -1,0 +1,210 @@
+diff --git a/inc/custom_buildconf.h b/inc/custom_buildconf.h
+index e69de29..dc50869 100644
+--- a/inc/custom_buildconf.h
++++ b/inc/custom_buildconf.h
+@@ -0,0 +1,17 @@
++#ifndef _INC_CUSTOM_BUILDCONF_H_
++#define _INC_CUSTOM_BUILDCONF_H_
++
++/* TB710FU (SM8650 dwc3 SuperSpeed+): enable USB 3.0 SS descriptors and raise
++ * USB/file buffer sizes from upstream's 8 KiB defaults. */
++#define CONFIG_USB_SS_SUPPORT 1
++
++#undef CONFIG_READ_FILE_BUFFER_SIZE
++#define CONFIG_READ_FILE_BUFFER_SIZE  (4*1024*1024)
++
++#undef CONFIG_MAX_TX_USB_BUFFER_SIZE
++#define CONFIG_MAX_TX_USB_BUFFER_SIZE (128*1024)
++
++#undef CONFIG_MAX_RX_USB_BUFFER_SIZE
++#define CONFIG_MAX_RX_USB_BUFFER_SIZE (128*1024)
++
++#endif
+diff --git a/inc/mtp.h b/inc/mtp.h
+index 6bdfc16..01d06cf 100644
+--- a/inc/mtp.h
++++ b/inc/mtp.h
+@@ -187,6 +187,6 @@ int build_response(mtp_ctx * ctx, uint32_t tx_id, uint16_t type, uint16_t status
+ int check_and_send_USB_ZLP(mtp_ctx * ctx , int size);
+ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newhandle, uint32_t parent_handle, uint32_t storage_id);
+ 
+-#define APP_VERSION "v1.10.2"
++#define APP_VERSION "v1.10.2-tb710fu2"
+ 
+ #endif
+diff --git a/inc/usb_gadget.h b/inc/usb_gadget.h
+index f3341cf..27a83d8 100644
+--- a/inc/usb_gadget.h
++++ b/inc/usb_gadget.h
+@@ -118,6 +118,10 @@ typedef struct _usb_ffs_cfg
+ 	uint32_t ss_count;
+ #endif
+ 
++#ifndef OLD_FUNCTIONFS_DESCRIPTORS
++	uint32_t os_count;
++#endif
++
+ #ifdef CONFIG_USB_FS_SUPPORT
+ 	EndPointsDesc ep_desc_fs;
+ #endif
+@@ -130,6 +134,11 @@ typedef struct _usb_ffs_cfg
+ 	SSEndPointsDesc ep_desc_ss;
+ #endif
+ 
++#ifndef OLD_FUNCTIONFS_DESCRIPTORS
++	struct usb_os_desc_header  os_desc_header;
++	struct usb_ext_compat_desc os_desc_compat;
++#endif
++
+ } __attribute__ ((packed)) usb_ffs_cfg;
+ 
+ typedef struct _ffs_strings
+diff --git a/src/usb_gadget.c b/src/usb_gadget.c
+index 4558568..c546a14 100644
+--- a/src/usb_gadget.c
++++ b/src/usb_gadget.c
+@@ -251,6 +251,17 @@ void fill_ep_descriptor(mtp_ctx * ctx, usb_gadget * usbctx,struct usb_endpoint_d
+ 
+ 		ss_descriptor->ep_desc_comp.bLength = sizeof(struct usb_ss_ep_comp_descriptor);
+ 		ss_descriptor->ep_desc_comp.bDescriptorType = USB_DT_SS_ENDPOINT_COMP;
++		if (flags & EP_BULK_MODE)
++		{
++			/* [tb710fu] Match AOSP MtpDescriptors: burst up to 7 packets (bMaxBurst=6)
++			 * on USB 3.x SuperSpeed bulk endpoints for full dwc3 throughput. */
++			ss_descriptor->ep_desc_comp.bMaxBurst = 6;
++		}
++		else
++		{
++			/* [tb710fu] USB 3.x requires wBytesPerInterval on periodic (INT) endpoints. */
++			ss_descriptor->ep_desc_comp.wBytesPerInterval = htole16(28);
++		}
+ 	}
+ #endif
+ 
+@@ -755,6 +766,13 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 
+ 	while (!ctx->stop)
+ 	{
++		if (ctx->usb_device < 0)
++		{
++			/* [tb710fu] Guard against stale/closed fd spinning select() on EBADF. */
++			PRINT_ERROR("handle_ffs_ep0 : usb_device fd is invalid, leaving");
++			goto end;
++		}
++
+ 		FD_ZERO(&read_set);
+ 		FD_SET(ctx->usb_device, &read_set);
+ 
+@@ -768,9 +786,6 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 			ret = select(ctx->usb_device+1, &read_set, NULL, NULL, NULL);
+ 		}
+ 
+-		if(ctx->wait_connection && ret == 0 )
+-			continue;
+-
+ 		if( ret < 0 )
+ 		{
+ 			if( shutdown_requested )
+@@ -778,11 +793,27 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 				ctx->stop = 1;
+ 				goto end;
+ 			}
++			if( errno == EINTR )
++			{
++				continue;
++			}
++			if( errno == EBADF )
++			{
++				PRINT_ERROR("handle_ffs_ep0 : select EBADF (fd %d), leaving", ctx->usb_device);
++				goto end;
++			}
++			PRINT_ERROR("handle_ffs_ep0 : select error (%m)");
+ 			continue;
+ 		}
+ 
++		/* [tb710fu] Idle timeout is not a disconnect; keep waiting. */
+ 		if( ret == 0 )
+-			return ret;
++		{
++			PRINT_DEBUG("handle_ffs_ep0 : idle timeout, keep waiting");
++			timeout.tv_sec = 0;
++			timeout.tv_usec = 0;
++			continue;
++		}
+ 
+ 		timeout.tv_sec = 0;
+ 
+@@ -790,6 +821,11 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 
+ 		if (ret < 0)
+ 		{
++			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++			{
++				PRINT_DEBUG("handle_ffs_ep0 : Read interrupted (%m), retrying");
++				continue;
++			}
+ 			PRINT_ERROR("handle_ffs_ep0 : Read error %d (%m)", ret);
+ 			goto end;
+ 		}
+@@ -814,6 +850,21 @@ int handle_ffs_ep0(usb_gadget * ctx)
+ 
+ 				if (!status)
+ 				{
++					/* [tb710fu] Query negotiated endpoint wMaxPacketSize (512 on USB2 HS,
++					 * 1024 on USB3 SS) so ZLP logic matches the active link speed. */
++					struct usb_endpoint_descriptor ep_desc;
++					if (ctx->ep_handles[EP_DESCRIPTOR_IN] >= 0 &&
++					    ioctl(ctx->ep_handles[EP_DESCRIPTOR_IN],
++					          FUNCTIONFS_ENDPOINT_DESC, &ep_desc) == 0)
++					{
++						uint16_t mps = le16toh(ep_desc.wMaxPacketSize) & 0x07ff;
++						if (mps >= 64)
++						{
++							mtp_context->max_packet_size = mps;
++							PRINT_MSG("handle_ffs_ep0 : negotiated max_packet_size = %u", mps);
++						}
++					}
++
+ 					ctx->stop = 0;
+ 					if( ctx->thread_not_started )
+ 						ctx->thread_not_started = pthread_create(&ctx->thread, NULL, io_thread, ctx);
+@@ -1043,6 +1094,10 @@ usb_gadget * init_usb_mtp_gadget(mtp_ctx * ctx)
+ 			usbctx->usb_ffs_config->flags |= htole32(FUNCTIONFS_HAS_SS_DESC);
+ #endif
+ 
++			/* [tb710fu] Advertise MS OS 1.0 Extended Compat ID ("MTP") for
++			 * zero-driver Windows recognition. */
++			usbctx->usb_ffs_config->flags |= htole32(FUNCTIONFS_HAS_MS_OS_DESC);
++
+ #endif
+ 			usbctx->usb_ffs_config->length = htole32(sizeof(usb_ffs_cfg));
+ 
+@@ -1071,6 +1126,20 @@ usb_gadget * init_usb_mtp_gadget(mtp_ctx * ctx)
+ 			fill_ep_descriptor(ctx, usbctx, &usbctx->usb_ffs_config->ep_desc_ss.ep_desc_int_in,3, EP_INT_MODE | EP_IN_DIR | EP_SS_MODE);
+ #endif
+ 
++#ifndef OLD_FUNCTIONFS_DESCRIPTORS
++			usbctx->usb_ffs_config->os_count = htole32(1);
++			usbctx->usb_ffs_config->os_desc_header.interface  = 0;
++			usbctx->usb_ffs_config->os_desc_header.dwLength   = htole32(
++				sizeof(struct usb_os_desc_header) + sizeof(struct usb_ext_compat_desc));
++			usbctx->usb_ffs_config->os_desc_header.bcdVersion = htole16(0x0100);
++			usbctx->usb_ffs_config->os_desc_header.wIndex     = htole16(0x0004);
++			usbctx->usb_ffs_config->os_desc_header.bCount     = 1;
++			usbctx->usb_ffs_config->os_desc_header.Reserved   = 0;
++			usbctx->usb_ffs_config->os_desc_compat.bFirstInterfaceNumber = 0;
++			usbctx->usb_ffs_config->os_desc_compat.Reserved1 = 1;
++			memcpy(usbctx->usb_ffs_config->os_desc_compat.CompatibleID, "MTP", 3);
++#endif
++
+ 			PRINT_DEBUG("init_usb_mtp_gadget :");
+ 			PRINT_DEBUG_BUF(usbctx->usb_ffs_config, sizeof(usb_ffs_cfg));
+ 
+@@ -1180,6 +1249,7 @@ void deinit_usb_mtp_gadget(usb_gadget * usbctx)
+ 			{
+ 				PRINT_DEBUG("Closing End Point %d...",i);
+ 				close(usbctx->ep_handles[i] );
++				usbctx->ep_handles[i] = -1;
+ 			}
+ 			i++;
+ 		}

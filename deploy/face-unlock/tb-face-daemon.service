@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU Face Unlock Daemon (YuNet + SFace over PipeWire)
+After=pipewire.service wireplumber.service graphical-session.target
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb-face-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

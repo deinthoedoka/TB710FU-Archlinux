@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAM_SO="/usr/lib/security/pam_tb_face.so"
+POLKIT_PAM="/etc/pam.d/polkit-1"
+SUDO_PAM="/etc/pam.d/sudo"
+PAM_LINE="-auth      sufficient   pam_tb_face.so timeout=4.0"
+
+TARGET_USER="${SUDO_USER:-alarm}"
+TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo 1000)"
+SOCK="/run/user/${TARGET_UID}/tb-face-unlock.sock"
+
+send_daemon_json() {
+    local payload="$1"
+    python3 - "$SOCK" "$payload" << 'PY'
+import socket, sys, json
+sock_path, payload = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(8.0)
+s.connect(sock_path)
+s.sendall((payload + "\n").encode())
+buf = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        txt = line.decode("utf-8", errors="replace").strip()
+        if txt:
+            print(txt, flush=True)
+            try:
+                ev = json.loads(txt).get("event")
+                if ev in ("matched", "timeout", "cancelled", "disabled", "pam_disabled", "no_faces_enrolled", "error"):
+                    s.close()
+                    sys.exit(0)
+            except Exception:
+                pass
+s.close()
+PY
+}
+
+cmd_status() {
+    echo "PAM 模块:    $([ -f "$PAM_SO" ] && echo "已安装 ($PAM_SO)" || echo "未安装")"
+    echo "polkit-1:    $([ -f "$POLKIT_PAM" ] && grep -q pam_tb_face "$POLKIT_PAM" && echo "已启用 ($POLKIT_PAM)" || echo "未启用")"
+    echo "sudo:        $([ -f "$SUDO_PAM" ] && grep -q pam_tb_face "$SUDO_PAM" && echo "已启用 ($SUDO_PAM)" || echo "未启用")"
+    if [ -S "$SOCK" ]; then
+        echo "daemon 套接字: 正常 ($SOCK)"
+        python3 - "$SOCK" << 'PY'
+import socket, sys, json
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.connect(sys.argv[1])
+s.sendall(b'{"cmd":"get_state"}\n')
+data = s.recv(8192).decode("utf-8", errors="replace").splitlines()[0]
+st = json.loads(data)
+cfg = st.get("config", {})
+print(f"锁屏人脸解锁:   {cfg.get('enabled', True)}")
+print(f"授权弹窗刷脸:   {cfg.get('pam_enabled', True)}")
+print(f"已录入人脸数:   {len(st.get('faces', []))}")
+PY
+    else
+        echo "daemon 套接字: 未运行 ($SOCK)"
+    fi
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "需要 root 权限（请使用 sudo tb-face-pam $*）" >&2
+        exit 1
+    fi
+}
+
+cmd_enable() {
+    if [ -S "$SOCK" ]; then
+        send_daemon_json '{"cmd":"set_config","pam_enabled":true}' >/dev/null
+    fi
+    if [ "$(id -u)" -eq 0 ] && [ ! -f "$POLKIT_PAM" ]; then
+        cat > "$POLKIT_PAM" << 'EOF'
+#%PAM-1.0
+
+-auth      sufficient   pam_tb_face.so timeout=4.0
+auth       include      system-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+EOF
+        chmod 0644 "$POLKIT_PAM"
+    fi
+    echo "已开启弹窗人脸识别授权。"
+}
+
+cmd_disable() {
+    if [ -S "$SOCK" ]; then
+        send_daemon_json '{"cmd":"set_config","pam_enabled":false}' >/dev/null
+    fi
+    echo "已暂停弹窗人脸识别授权（退回密码输入，锁屏解锁不受影响）。"
+}
+
+cmd_enable_sudo() {
+    require_root enable-sudo
+    if grep -q "pam_tb_face.so" "$SUDO_PAM"; then
+        echo "sudo 已启用 pam_tb_face.so"
+        return 0
+    fi
+    cp -a "$SUDO_PAM" "${SUDO_PAM}.bak-tb-face"
+    awk -v line="$PAM_LINE" '
+        BEGIN { inserted = 0 }
+        !inserted && /^auth[[:space:]]/ { print line; inserted = 1 }
+        { print }
+    ' "${SUDO_PAM}.bak-tb-face" > "$SUDO_PAM"
+    chmod 0644 "$SUDO_PAM"
+    echo "已为 sudo 启用人脸识别（SSH 远程会话自动跳过）。"
+}
+
+cmd_disable_sudo() {
+    require_root disable-sudo
+    if ! grep -q "pam_tb_face.so" "$SUDO_PAM"; then
+        echo "sudo 未启用 pam_tb_face.so"
+        return 0
+    fi
+    sed -i '/pam_tb_face\.so/d' "$SUDO_PAM"
+    echo "已关闭 sudo 人脸识别。"
+}
+
+cmd_test() {
+    if [ ! -S "$SOCK" ]; then
+        echo "tb-face-daemon 未运行: $SOCK" >&2
+        exit 1
+    fi
+    echo "开始模拟 PAM 人脸验证（超时 4 秒，请正对前摄）..."
+    send_daemon_json '{"cmd":"verify","skip_delay":true,"timeout":4.0,"source":"pam","pam_service":"tb-face-pam-test"}'
+}
+
+case "${1:-status}" in
+    status)       cmd_status ;;
+    enable)       cmd_enable ;;
+    disable)      cmd_disable ;;
+    enable-sudo)  cmd_enable_sudo ;;
+    disable-sudo) cmd_disable_sudo ;;
+    test)         cmd_test ;;
+    *)
+        echo "用法: tb-face-pam {status|enable|disable|enable-sudo|disable-sudo|test}"
+        exit 2
+        ;;
+esac
