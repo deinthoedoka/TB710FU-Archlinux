@@ -2,281 +2,144 @@
 
 # Arch Linux ARM for the Lenovo Xiaoxin Pad Pro GT (TB710FU)
 
-Turn this Snapdragon 8 Gen 3 tablet into a full Arch Linux desktop while **keeping the
-stock ZUXOS intact**: `boot_a` hosts a kShimC boot menu — pick ZUXOS or Arch with the
-volume keys at every boot, and neither side touches the other.
+Daily-driver **Arch Linux ARM + GNOME 51** port for the Lenovo Xiaoxin Pad Pro GT
+(Snapdragon 8 Gen 3 / SM8650), booted natively via **ARM64 UEFI U-Boot → systemd-boot**
+and installed via **pure Fastboot** (no kShimC, no NBD).
 
-**Supported hardware**: TB710FU (Xiaoxin Pad Pro GT, SM8650 / 12 GB / 256 GB) with an
-unlocked bootloader only. Do not flash this on any other device.
+**Supported hardware**: TB710FU (Xiaoxin Pad Pro GT, SM8650, 128 GB / 256 GB / 512 GB)
+with an unlocked bootloader only. Do not flash this on any other device.
 
-> The install guide ([docs/INSTALL.md](docs/INSTALL.md)) and the prebuilt-release guide
-> ([release/README.md](release/README.md)) are bilingual (English + 简体中文); the other
-> docs in `docs/` are currently Chinese-only.
-
----
-
-## What you get
-
-A tablet that works like a laptop:
-
-- 3200×2000 @ 120 Hz built-in display, native panel driver, KDE Plasma 6 desktop
-- Touch, stylus (incl. button mapping), external keyboard and mouse
-- Quad speakers, microphones, headphone / Bluetooth audio
-- Wi-Fi 7 (WCN7850) and Bluetooth
-- Ambient light sensor → auto brightness with learning; the login screen too
-- Flip-cover hall sensor: close → screen off + lock + suspend (5 s, cancelled if reopened); open → screen on, press power to resume
-- Three power profiles (power-saver / balanced / performance), GPU touch boost
-- Battery level and charging status display correctly; suspend via s2idle
-- Everyday desktop software: Firefox, LibreOffice, Dolphin, Konsole, Discover (Flatpak)
-- Optional: QQ, WeChat (official ARM64 builds), Steam (Valve ARM64 client), FEX to run
-  x86_64 games
-
-The Android side (ZUXOS) stays exactly as it is — switch back any time.
+> **v2.0 Architecture Update**: The active mainline moved from the historical
+> KDE Plasma 6 + kShimC + NBD setup (v1.0–v1.4) to **GNOME 51 + native UEFI U-Boot +
+> pure Fastboot + slim kernel 7.2.6-tb710fu**. Legacy `build/rom/`, `deploy/plasma/`,
+> and `deploy/droidloom/` directories remain in-tree for reference with older tags.
 
 ---
 
 ## Hardware support status
 
-| Part | Status | Notes |
+| Subsystem | Status | Notes |
 | --- | --- | --- |
-| Built-in display 3200×2000 | ✅ | Dual DSI + DSC, native panel driver; **120 Hz only** — 60 Hz gives a black screen / artifacts |
-| Touch / stylus | ✅ | NT36532, incl. stylus button mapping |
-| GPU | ✅ | Adreno 750 (freedreno), Vulkan / OpenGL |
-| Audio | ✅ | 4× AW882xx + TDM; speakers, microphones, headset |
-| Wi-Fi 7 | ✅ | WCN7850 / ath12k, 2.4 / 5 / 6 GHz |
-| Bluetooth | ✅ | WCN7850 |
-| Ambient light / accelerometer | ✅ | ADSP + hexagonrpcd + iio-sensor-proxy |
-| Flip-cover hall | ✅ | GPIO66; closed = screen off + lock + suspend (5 s, cancelled if reopened) |
-| Charging / battery | ✅ | incl. the "fast charging shows as discharging" fix |
-| Suspend | ✅ | s2idle + UFS self-heal |
-| Volume / power keys | ✅ | Hardware order is reversed; swapped in software |
+| Built-in display 3200×2000 | ✅ | Dual DSI + DSC @ **120 Hz**, Display P3 ICC gamut switch, fast wake DPMS |
+| Touch & active stylus | ✅ | NT36532 touch + Lenovo Tab Pen Plus (pressure/tilt/buttons) + double-tap wake/sleep |
+| Original Pogo keyboard | ✅ | Native 3-pin `lenovo_keyboard.ko` + merged DTS (`deploy/pogo-pen/`) |
+| GPU & Video VPU | ✅ | Adreno 750 (up to 903 MHz OPP, freedreno Vulkan/GL), iris v4l2m2m + VA-API decode/encode |
+| External DP display | ✅ | USB-C DisplayPort Alt-Mode casting & mirror (`deploy/dp-cast/`) + virtual touchpad (`deploy/dexhid/`) |
+| Speakers & microphones | ✅ | 4× AW882xx TDM speakers + **built-in dual microphones** (`wcd939x` `swr2 1` DAI fix, `deploy/mic/`) |
+| Cameras & rear flash | ✅ | Rear (`gc13a2` + `gt9772b` AF + `gc02m1`) & front (`ov13b10`) via libcamera/PipeWire + LED torch (`deploy/torch/`) |
+| Face unlock & PAM | ✅ | Front-camera GNOME lock-screen unlock & optional sudo/polkit PAM (`deploy/face-unlock/`) |
+| Wi-Fi 7 & Bluetooth | ✅ | WCN7850 (`ath12k`, fast `mhi` resume) + BT state persistence (`deploy/bt-state/`) |
+| USB3 MTP storage | ✅ | SuperSpeed MTP-only (`umtprd v1.10.2` + MS OS 1.0 + lock-screen auto-lock + Quick Settings toggle) |
+| Sensors & gyroscope | ✅ | ADSP ambient light + accelerometer (tuned rotation threshold) + on-demand **gyroscope** D-Bus bridge (`deploy/gyro/`) |
+| Flip-cover hall sensor | ✅ | GPIO66 wakeup: close → lock + suspend, open → wake (`deploy/cover-suspend/`) |
+| Charging, RTC & suspend | ✅ | PMIC `current_inverted=1`, USB-C/eUSB2/UCSI fixes, **RTC SDAM offset** (persists across cold boot), fast s2idle resume |
+| OTA system updates | ✅ | Native GNOME Settings → System Updates backed by `deinthoedoka/tb710fu-update` pacman repo (`deploy/system-updater/`) |
 | Fingerprint | ❌ | No Linux driver |
-| Camera | ❌ | No Linux driver |
-| Cellular / GPS | ❌ | This model has no modem |
+| 144 Hz panel mode | ⚠️ | Panel defaults to 120 Hz; 144 Hz research kept in `deploy/panel-144hz/` & `deploy/dpu-highrefresh/` |
+| Cellular / GPS | ❌ | Wi-Fi tablet, no modem |
 
 ---
 
-## Fixes and optimizations
+## Highlights (v2.0)
 
-This is not a "it boots" port — it is tuned for daily use:
+### Boot & slim kernel (`build/uboot/`, `build/kernel/`, `build/rom-fastboot/`)
 
-### Display
+- **Native UEFI U-Boot**: `boot_a` (~1.5 MiB AVB-signed `u-boot.bin`) scans UFS for
+  `userdata` (ext4) and chainloads `/EFI/BOOT/BOOTAA64.EFI` (`systemd-boot`) →
+  `/loader/entries/arch.conf` → `/boot/Image` + `/boot/sm8650-lenovo-tb710fu.dtb`.
+  Hold **Volume Down** at boot for the U-Boot maintenance menu (USB ACM console, Fastboot, EDL 9008).
+- **Slim kernel (`7.2.6-tb710fu #10`)**: `Image` reduced from 43 MB → 23 MB and modules from
+  101 MB → 14 MB (ZSTD); embedded `initramfs` probes `userdata` directly (~0.43 s kernel stage).
+- **Latest DTS & kernel fixes**: RTC SDAM offset, rear/front cameras + `tb_flash_overlay`,
+  Pogo keyboard + active pen, GPU 903 MHz OPP, DP-cast PHY/resume patches, `mhi` fast wake,
+  USB-C/eUSB2/UCSI/WCD939x charging & glitch fixes, and dual-microphone `swr2 1` DAI routing.
+- **Pure Fastboot flashing**: Windows (`.bat`/PowerShell) and Linux (`flash.sh`) scripts write
+  only `misc`, `boot_a`, and `userdata` (`super` and all critical partitions stay untouched).
 
-- The panel drivers load in a fixed order (`aw37503 → sy7758 → dispcc → panel → msm`)
-  so udev's early probing cannot wipe the ABL's simpledrm framebuffer; after loading,
-  one DRM off/on cycle clears the NT36532 latching race.
-- `dispcc_sm8550` auto-probe is blocked — otherwise it reconfigures the PLL and blacks
-  the screen out.
-- The panel driver carries full dual-DSI + DSC timing; 3200×2000 @ 120 Hz is stable.
-- The login screen and the desktop share one `kwinoutputconfig.json` (scaling, ICC,
-  brightness).
+### GNOME 51 tablet experience (`deploy/`)
 
-### Colour
-
-- The panel covers ~98% DCI-P3 but has no EDID, so KDE defaults to sRGB output and
-  colours look oversaturated.
-- Ships a minimal Display P3 ICC (604 B, generated in pure Python): the `accurate` mode
-  maps sRGB content correctly. Two more modes — `native` (vivid, untagged) and `soft`
-  (AdobeRGB, softer) — switchable from the menu / CLI in one click.
-
-### Touch & performance
-
-- First login auto-sets the panel scaling to 2× (changeable).
-- GPU `min_freq` touch boost: 629 → 422 → 231 MHz while touching, back down on release —
-  scrolling feels much snappier.
-- Three power profiles, served by a bundled daemon that owns
-  `org.freedesktop.UPower.PowerProfiles`:
-  - `power-saver`: CPU capped at 50%, GPU ≤ 422 MHz, touch boost off
-  - `balanced`: everything unrestricted
-  - `performance`: CPU min frequency raised to 35% of the maximum
-- The "Power Management" page in System Settings actually switches profiles (the stock
-  power-profiles-daemon only shows "unavailable" on Snapdragon). The service is ordered
-  **before `display-manager.service`** — PowerDevil probes profiles exactly once at
-  startup and never retries, so it must lose the boot race.
-
-### Audio
-
-- Fixed the LPASS clock race during ADSP bring-up: clock registration no longer sends
-  commands to a DSP that has not started yet — `rpmsg_send()` used to block forever and
-  hang the boot.
-- Fixed the "first playback is silent" issue: `tb-audio-init` plays one second of
-  silence to clock the TDM bus, then turns the four amplifiers "on" (they are ENUM
-  controls where `on` actually writes 0).
-- WirePlumber config pins the speaker routing and disables the unpopulated inputs.
-
-### Video
-
-- Hardware decode is fully wired up: the `iris` VPU is a **stateful** decoder, so the
-  correct userspace path is **v4l2m2m** (in-tree ffmpeg ships h264/hevc/vp9 v4l2m2m);
-  mpv defaults to `hwdec=v4l2m2m-copy` (`/etc/mpv/mpv.conf`). 4K H264 decodes at ~12×
-  realtime (HEVC 35×, VP9 25×).
-- **VA-API** is available on top of the same device (radxa `qcom-va-driver`), which is
-  what VLC, OBS and libva-based apps need: H264 all profiles, HEVC Main/Main10, VP9
-  profile 0/2 and AV1 decode, plus H264/HEVC encode. A 4K60 HEVC 56 Mbps file decodes
-  at ~227 fps (3.8×). mpv runs zero-copy (`hwdec=vaapi`), Firefox and native VLC
-  hardware-decode, OBS lists "FFmpeg VAAPI H.264/HEVC" encoders. The driver needs five
-  iris kernel patches (`build/patches/000[2-6]-media-iris-*`, applied by
-  `build_kernel.sh`), one of them a TB710FU port; install with `deploy/vaapi`
-  (prebuilt driver and module on Release v1.2).
-- Firefox plays 4K H264 with hardware decode out of the box — no prefs needed
-  (V4L2m2m is compiled in since Firefox ~116); the RDD decoder process sits at ~0.2%
-  CPU while the VPU stays active. `deploy/vaapi/install.sh` additionally sets the
-  VA-API prefs, which is the faster path for 4K60.
-- Flatpak apps can never use the VA-API driver (their sandbox has its own
-  `/usr/lib/dri`); use native packages.
-
-### Network
-
-- ath12k: process-context polling disabled (it races NAPI for the same SRNG and
-  oopses), hardware dedup enabled (otherwise retransmitted MPDUs are dropped as
-  duplicates and TCP falls to 0.1–0.5 MB/s), board name pinned.
-- The driver loads on demand (`tb-wifi.service`) so the early boot phase cannot take
-  the board down.
-- Regulatory domain CN; NetworkManager owns every interface except `usb0`.
-- MTP over the cable: plugging into a PC exposes `/home/alarm` as an MTP storage
-  device (uMTP-Responder over FunctionFS, sharing the NCM gadget; deploy/mtp).
-- `systemd-networkd-wait-online` is masked — networkd manages zero interfaces here,
-  and the unit otherwise stalls boot for minutes on link flaps.
-
-### Sensors & auto brightness
-
-- The ADSP sensor chain: `hexagonrpcd` (with a local method-36 patch) + the sensor
-  registry + `iio-sensor-proxy` → lux readings.
-- Custom auto-brightness: stepless 0.5%–2% per 100 ms across 12 logarithmic lux
-  anchors; manual brightness changes are learned (the curve stops overriding you under
-  the same light); idle dimming only pauses the daemon and never learns.
-- On the plasmalogin login screen, a separate `tb-als-greeter` writes the backlight
-  directly, so brightness stays continuous across login.
-
-### Power, charging & suspend
-
-- **Charging display fix**: the PMIC firmware reports charging current as negative, so
-  UPower 1.91 showed fast charging as "discharging". The driver gains a
-  `current_inverted=1` module parameter (no DTB / boot_a changes) and wall charging now
-  displays correctly.
-- Forced s2idle (deep sleep never wakes on this board), plus a `host_reset` self-heal
-  for the UFS controller on resume — fixes sporadic UFS dropouts.
-- UFS runtime power management enabled to cut idle power.
-- The volume keys are wired opposite to their labels; `tb-volume-swap` swaps them after
-  udev enumeration.
-
-### Desktop & interaction
-
-- Plasma 6 + the plasmalogin login manager; 2× scaling on first login (the reference
-  device runs 2.5× — change any time); Dolphin / Konsole / Discover included.
-- The System Monitor's GPU page works: a patched ksystemstats GPU plugin adds a
-  platform-device (msm/Adreno) backend — usage from DRM fdinfo, frequency from devfreq,
-  temperature from the `gpuss` hwmon zones (deploy/monitor; prebuilt plugin on the
-  Release page).
-- Chinese environment: `zh_CN.UTF-8`, Noto / Source Han fonts, fontconfig prefers SC
-  glyphs.
-- A short power-button press does not power off (the desktop menu decides); a long
-  press stays with the PMIC; the flip cover is handled by its own daemon.
+- **Desktop & navigation**: Left-dock + desktop icons (`ubuntu-desktop`, `add-to-desktop`,
+  `ding-touch-menu`, `app-grid`), Android-style full-screen touch gestures (`touch-gestures`),
+  edge palm rejection (`edge-guard`), top-bar AppIndicator tray (`tray`), native volume key
+  direction + vertical right-side OSD (`volume`), and GNOME About hardware info (`hw-info`).
+- **Quick Settings & GNOME Settings integrations**:
+  - Quick Settings toggles: Auto-Brightness (`als-toggle`), USB Mode MTP/Charge (`usb-toggle`),
+    Rear Flashlight Torch (`torch`), and DP Cast (`dp-cast`).
+  - Native GNOME Settings sub-pages: System Updater (`system-updater`), Face Unlock & PAM
+    (`face-unlock`), Edge Guard (`edge-guard`), and Double-Tap Wake/Sleep (`gesture-wake`).
+- **On-screen keyboard & input**: OSK edit toolbar (`osk-toolbar`), IBus candidate bar
+  (`osk-candidates`), Rime / 9-key T9 OSK (`osk-rime`), and fcitx5/IBus coexistence (`wowtype`).
+- **Performance, memory & stability**: On-demand socket/D-Bus activation for `tb-updaterd`,
+  `tb-face-daemon`, `tb-torch`, `tb-gyro`, and DP-hotplug `tb-dp-mirror`/`dexhid`; CPU/GPU
+  touch boost & three power profiles (`power-tuning`, `sched`); boot/session/resume speedups
+  (`boot-speed`, `session-speed`, `resume-speed`, `backlight-dpms`, `initramfs-init`);
+  `libgvc` null-deref & `mutter` touch crash fixes (`libgvc-patch`, `mutter-touch-fix`, `display-heal`).
 
 ---
 
 ## Repository layout
 
+```text
+build/
+  uboot/          Native ARM64 UEFI U-Boot patch, board DTS/env, fragment, and AVB packer
+  kernel/         Latest 2026-11-29 board DTS/dtsi, slim kernel config, and driver overlay
+  patches/        Base SM8650/TB710FU & VA-API iris kernel patches (0001–0006)
+  rom-fastboot/   Pure Fastboot ROM builder, OOBE cleaner, verifier, and Windows/Linux flash scripts
+  rootfs/         Base rootfs payload (audio, Wi-Fi, USB3 MTP + tb-usb-mgr, GNOME toggles)
+  initramfs/      Minimal userdata-only initramfs script
+  rom/            Legacy kShimC + NBD ROM tooling (historical, v1.x)
+deploy/           Modular device-side fixes, GNOME 51 extensions, daemons, and kernel modules
+apps/             Optional desktop & application notes (Steam / FEX / QQ / WeChat)
+packages/         Historical reference pacman list (v1.x)
+docs/             Install, hardware, features, known issues, troubleshooting (v1.x baseline)
+release/          Firmware injection and image packing scripts
+third_party/      hexagonrpc sources and sensor config
 ```
-build/       kernel / boot / rootfs / vbmeta builds; local kernel patches; NBD install service
-deploy/      one-shot device-side fixes over SSH: brightness, gamut, cover, GPU, power, misc
-apps/        install notes for the desktop and apps (Steam / FEX / QQ / WeChat / 302)
-packages/    reference device pacman package list
-docs/        install, features, hardware, known issues, troubleshooting
-release/     prebuilt-release usage, firmware injection, image packing scripts
-third_party/ hexagonrpc sources and sensor config
-```
+
+See [deploy/README.md](deploy/README.md) for the full catalog of device-side modules,
+[build/uboot/README.md](build/uboot/README.md) for U-Boot builds, and
+[build/kernel/README.md](build/kernel/README.md) for the slim kernel & DTS overlay.
+
+---
 
 ## Quick start
 
-> Full steps (partitioning, NBD install, UFS write, pitfalls) in
-> [docs/INSTALL.md](docs/INSTALL.md). Flashing `boot_a` writes to the device — read it
-> before you act.
+1. **Prerequisites**: Unlocked TB710FU bootloader and a full EDL backup kept safely offline.
+2. **Build U-Boot (`boot_a`)**: Follow [build/uboot/README.md](build/uboot/README.md) using your
+   own stock `boot_a.img` as the AVB header template.
+3. **Build slim kernel & DTB**: Follow [build/kernel/README.md](build/kernel/README.md) to build
+   `/boot/Image`, modules, and `/boot/sm8650-lenovo-tb710fu.dtb`.
+4. **Flash via Fastboot**: Use `build/rom-fastboot/linux/flash.sh` (Linux) or
+   `build/rom-fastboot/windows/flash.bat` (Windows) — see
+   [build/rom-fastboot/windows/README.zh-CN.md](build/rom-fastboot/windows/README.zh-CN.md).
+5. **Apply modular updates**: Deploy individual modules from `deploy/` over SSH, or receive
+   incremental device updates directly in **Settings → System → System Updates**
+   (`deinthoedoka/tb710fu-update`).
 
-1. **Prepare**: unlock the bootloader; take an EDL full-partition backup; you need a
-   Linux / WSL2 build host.
-2. **Build**:
-   ```bash
-   ./build/fetch-deps.sh
-   bash build/wsl_build.sh all                        # Image, dtb, modules, kShimC, arch-nbd.img
-   bash build/make-boot.sh /path/to/stock_boot_a.img  # boot_zui.img / boot_arch.img
-   ```
-3. **Flash**: `out/boot/boot_arch.img` → `boot_a` (only `boot_a` is written).
-4. **Install**: boot the built Arch rootfs over USB NBD; `install_ufs.sh` writes the
-   system into an 80 GiB partition carved off the end of userdata.
-5. **Deploy**: once booted, on the PC run `deploy/deploy_all.sh <tablet-ip>`.
-6. **Apps**: `apps/install/desktop.sh` installs the desktop; the rest under `apps/`.
-
-**Don't want to build anything?** Download `Image`, the dtb, `kShimC.bin`, the packer
-and the firmware-less rootfs from the
-[Release](https://github.com/deinthoedoka/TB710FU-Archlinux/releases) and pack them
-with your own `boot_a` — see [release/README.md](release/README.md). No cross-compile
-environment needed. The Release contains no ready-to-flash boot image and no vendor
-firmware — the reasons are on that page.
-
-## Known issues
-
-See [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md). The three most common:
-
-- The panel runs at 120 Hz only; 60 Hz gives a black screen / artifacts.
-- Login occasionally shows a black screen until you touch it.
-- **Every Arch reboot burns one A/B retry count**: before rebooting repeatedly, boot
-  ZUXOS once so Android marks its slot successful — otherwise the counter hitting zero
-  leaves you in fastboot.
-
-## Releases (maintainer notes)
-
-The repository keeps sources and scripts; the "usable without building" artifacts go
-to Release assets. A generated set lives in `out-release/` (excluded by `.gitignore`,
-not part of the repo). After pushing code updates, cut a release:
-
-```bash
-gh release create vX.Y \
-  out-release/Image out-release/sm8650-lenovo-tb710fu-kshim.dtb \
-  out-release/kShimC.bin out-release/MultiBootKernelPatcher \
-  out-release/modules-7.2.6-tb710fu.tar \
-  out-release/arch-nbd-base.img.zst.part00 out-release/arch-nbd-base.img.zst.part01 \
-  out-release/SHA256SUMS \
-  --notes-file out-release/RELEASE-NOTES.md
-```
-
-When regenerating with `release/make-image.sh` the number of volume parts may change —
-go by what `out-release/` actually contains. **Do not** upload `boot_arch.img`: `boot_a`
-must be packed from each user's own stock image (see [release/README.md](release/README.md)).
+---
 
 ## What is NOT in this repository
 
-To keep this publishable, the following are **not** included (please don't ask others
-for them either):
+To keep this repository clean and publishable, the following are excluded:
 
-- SSH private keys, Wi-Fi passwords, account tokens
-- Browser, Steam, QQ, WeChat user data and personal files
-- Device serials, `socinfo/`, EDL full-partition backups, `super.img`
-- Vendor firmware and the sensor registry (extract them from your own device with
-  `build/collect_firmware.sh`)
-- Steam / QQ / WeChat / Steamcommunity-302 binaries
-- Waydroid images and temporary artifacts from the GNOME era
+- SSH private keys, Wi-Fi passwords, GitHub/account tokens, and personal user data
+- Device serials, `socinfo/`, EDL full-partition backups, and `super.img`
+- Vendor firmware blobs and sensor registries (extract from your own device via `build/collect_firmware.sh`)
+- Large prebuilt binaries, ROM `.img`/`.7z` images, compiled `.ko`/`.so`/ELF artifacts, ONNX models
+  (see `deploy/face-unlock/README.md`), and large Rime dictionaries
+- Proprietary app binaries (Steam / QQ / WeChat / WPS) and retired experimental folders
 
-## Credits
+---
 
-This port stands on the work of many people — see [CREDITS.md](CREDITS.md). Core
-upstream:
+## Credits & License
 
-- [tb710fu-hyperos-steamos](https://github.com/lich-wang/tb710fu-hyperos-steamos) (board support, kernel patches, kShimC integration)
-- [armadaos-freedom](https://github.com/mydanyi/armadaos-freedom) (SM8650 kernel patch baseline)
-- [tb710fu-linux](https://github.com/MeteoricmeteorLL/tb710fu-linux) (DTS, panel / touch / audio / Wi-Fi)
-- [kShimC](https://github.com/sunflower2333/kShimC), [DualBootKernelPatcher](https://github.com/Project-Aloha/DualBootKernelPatcher)
-- [hexagonrpc](https://github.com/linux-msm/hexagonrpc)
-
-## License
-
-The scripts and docs in this repository are MIT. Kernel patches inherit the Linux
-kernel's GPL-2.0; upstream code and firmware follow their own licenses — see
-[CREDITS.md](CREDITS.md) and the LICENSE files in each directory.
+See [CREDITS.md](CREDITS.md) for upstream projects and acknowledgments. Scripts and docs are
+MIT-licensed ([LICENSE](LICENSE)); kernel and U-Boot patches/sources follow GPL-2.0; upstream
+components retain their original licenses.
 
 ## Disclaimer
 
-Flashing is risky: a wrong write can brick the device or destroy data. This project
-comes with no warranty. **Never** write `persist`, `modemst*`, `fsg`, `fsc`, `devinfo`,
-`frp`, `keystore`, `ssd`, `secdata`, `uefivarstore`, `cdt`, `ddr`, and never restore an
-old raw userdata image — QTEE anti-rollback will permanently break the PIN.
+Flashing is risky and comes with no warranty. **Never** erase or overwrite `persist`,
+`modemst*`, `fsg`, `fsc`, `devinfo`, `frp`, `keystore`, `ssd`, `secdata`, `uefivarstore`,
+`cdt`, `ddr`, or restore an old raw Android `userdata` image (QTEE anti-rollback will
+permanently break the Android PIN).
